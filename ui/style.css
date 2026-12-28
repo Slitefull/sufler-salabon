@@ -273,14 +273,12 @@ button:disabled {
 }
 
 /* Room for the window's own buttons, which macOS draws over the page. */
-@supports (-apple-visual-effect: -apple-system-glass-material) {
-  .bar {
-    padding-left: 90px;
-  }
+.mac .bar {
+  padding-left: 90px;
+}
 
-  #home {
-    --top: var(--bar);
-  }
+.mac #home {
+  --top: var(--bar);
 }
 
 .scroll {
@@ -491,9 +489,7 @@ button:disabled {
 #files strong {
   display: block;
   font-weight: 500;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 #files .icon {
@@ -503,6 +499,11 @@ button:disabled {
 
 #learned {
   margin-top: 22px;
+}
+
+#learned-note {
+  color: var(--accent);
+  font-size: 13px;
 }
 
 #answers {
@@ -829,9 +830,7 @@ input[type="password"] {
 }
 
 #hearing-text {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  max-height: 2lh;
   overflow: hidden;
 }
 
@@ -849,7 +848,35 @@ input[type="password"] {
 
 #toast p {
   flex: 1;
+  min-width: 0;
+  max-height: 40vh;
   padding: 8px 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  /* One line for every file that wasn't added. */
+  white-space: pre-line;
+}
+
+/* High contrast on Windows takes away the backgrounds that these are made of. */
+@media (forced-colors: active) {
+  [role="switch"] {
+    appearance: auto;
+    width: auto;
+    height: auto;
+  }
+
+  [role="switch"]::before {
+    display: none;
+  }
+
+  .meter i {
+    background: CanvasText;
+    forced-color-adjust: none;
+  }
+
+  .choice label:has(:checked) {
+    outline: 2px solid Highlight;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

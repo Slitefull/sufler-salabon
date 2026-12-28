@@ -30,6 +30,8 @@ use material::{File, Language, Learned, Material};
 struct App {
     material_path: PathBuf,
     material: Mutex<Material>,
+    /// What went wrong at the start. The window shows it once.
+    problem: Mutex<Option<String>>,
     keys: Mutex<Keys>,
     stop_learning: Notify,
     call: Mutex<Option<JoinHandle<()>>>,
@@ -47,14 +49,17 @@ struct View {
     language: Language,
     files: Vec<FileView>,
     answers: Option<Vec<AnswerView>>,
+    answers_language: Option<Language>,
     claude_key: bool,
     soniox_key: bool,
+    problem: Option<String>,
 }
 
 #[derive(Serialize)]
 struct FileView {
     name: String,
     chars: usize,
+    warning: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -75,6 +80,7 @@ impl App {
                 .map(|file| FileView {
                     name: file.name.clone(),
                     chars: file.text.chars().count(),
+                    warning: file.warning.clone(),
                 })
                 .collect(),
             answers: material.learned.as_ref().map(|learned| {
@@ -86,8 +92,10 @@ impl App {
                     })
                     .collect()
             }),
+            answers_language: material.learned.as_ref().map(|learned| learned.language),
             claude_key: keys.claude.is_some(),
             soniox_key: keys.soniox.is_some(),
+            problem: self.problem.lock().unwrap().take(),
         }
     }
 
@@ -152,11 +160,12 @@ fn add_file(app: State<App>, request: Request) -> Result<View, String> {
                 .ok()
         })
         .ok_or("Файл без назви.")?;
-    let text = documents::extract_text(&name, bytes)?;
+    let extracted = documents::extract_text(&name, bytes)?;
     app.change_material(|material| {
         material.add(File {
             name: name.into_owned(),
-            text,
+            text: extracted.text,
+            warning: extracted.warning,
         })
     })
 }
@@ -183,16 +192,18 @@ async fn learn(app: State<'_, App>, progress: Channel<usize>) -> Result<View, St
         lesson = claude::learn(&client, &material, report) => lesson?,
         () = app.stop_learning.notified() => return Ok(app.view()),
     };
-    app.change_material(|current| {
-        if current.files != material.files {
-            return Err("Файли змінилися під час навчання. Запусти його ще раз.".into());
-        }
-        current.learned = Some(Learned {
-            language: material.language,
-            lesson,
-        });
-        Ok(())
-    })
+    let mut current = app.material.lock().unwrap();
+    if current.files != material.files {
+        return Err("Файли змінилися під час навчання. Запусти його ще раз.".into());
+    }
+    current.learned = Some(Learned {
+        language: material.language,
+        lesson,
+    });
+    // The answers were paid for, so they stay in use even if they can't be saved.
+    current.save(&app.material_path)?;
+    drop(current);
+    Ok(app.view())
 }
 
 #[tauri::command]
@@ -239,7 +250,7 @@ fn start_call(app: State<App>, events: Channel<Event>) -> Result<(), String> {
             let _ = events.send(event);
         },
     };
-    let running = tauri::async_runtime::spawn(call.run(audio::Source::open));
+    let running = tauri::async_runtime::spawn(call.run(audio::Source::open()));
     if let Some(previous) = app.call.lock().unwrap().replace(running) {
         previous.abort();
     }
@@ -254,11 +265,22 @@ fn stop_call(app: State<App>) {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Two copies would write over each other's material. macOS doesn't open a second one.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }));
+    builder
         .setup(|app| {
             let material_path = app.path().app_data_dir()?.join("material.json");
+            let (material, problem) = Material::load(&material_path);
             app.manage(App {
-                material: Mutex::new(Material::load(&material_path)),
+                material: Mutex::new(material),
+                problem: Mutex::new(problem),
                 material_path,
                 keys: Mutex::new(Keys {
                     claude: Service::Claude.load(),

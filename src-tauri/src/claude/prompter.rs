@@ -28,6 +28,10 @@ const ANSWERING_TOKENS: i64 = 4_000;
 /// Answers usually begin within a second, but now and then one takes six or more. After this long
 /// the same question is asked again, and the reply that begins first is shown.
 const ASK_AGAIN_AFTER: Duration = Duration::from_millis(1_500);
+/// How long a reply may take to begin, with the library's own retries, and how long it may pause.
+/// Without these limits a stuck reply would hold the answer up for minutes.
+const BEGINS_WITHIN: Duration = Duration::from_secs(8);
+const LONGEST_PAUSE: Duration = Duration::from_secs(4);
 /// How alike, in percent, a line has to be to the question of a prepared answer.
 const COPIED: usize = 90;
 
@@ -76,13 +80,13 @@ impl Prompter {
     }
 
     /// Loads the material into Claude's cache, so that the first question isn't slower than the rest.
+    /// Fails only if the questions would fail too.
     pub async fn warm_up(&self) -> Result<(), String> {
-        self.clients[0]
-            .messages()
-            .create(self.params("...".into(), 0))
-            .await
-            .map(|_| ())
-            .map_err(|e| explain(e.into()))
+        let request = self.params("...".into(), 0);
+        match self.clients[0].messages().create(request).await {
+            Err(error) if !error.is_retryable() => Err(explain(error.into())),
+            _ => Ok(()),
+        }
     }
 
     /// Answers the last turn, or returns `None` if it needs no answer.
@@ -92,17 +96,21 @@ impl Prompter {
         turns: &[Turn],
         show: impl Fn(&str),
     ) -> Result<Option<String>, String> {
-        let question = conversation(turns);
-        if let Some(answer) = self.attempt(&question, &show).await? {
-            return Ok(answer);
+        let mut question = conversation(turns);
+        match self.attempt(&question, &show).await {
+            Ok(Some(answer)) => return Ok(answer),
+            // Claude named a prepared answer that doesn't exist, so none of them fits.
+            Ok(None) => question.push_str(&format!(
+                "\n\nNo line of the list covers this. Start with `{WRITTEN}` and write the answer \
+                 yourself."
+            )),
+            // The reply got stuck or broke off.
+            Err(failure) if failure.is_passing => {}
+            Err(failure) => return Err(failure.reason),
         }
-        // Claude named a prepared answer that doesn't exist, so none of them fits.
-        let question = format!(
-            "{question}\n\nNo line of the list covers this. Start with `{WRITTEN}` and write the \
-             answer yourself."
-        );
         self.attempt(&question, &show)
-            .await?
+            .await
+            .map_err(|failure| failure.reason)?
             .ok_or_else(|| "Claude нічого не відповів.".into())
     }
 
@@ -111,15 +119,13 @@ impl Prompter {
         &self,
         question: &str,
         show: impl Fn(&str),
-    ) -> Result<Option<Option<String>>, String> {
+    ) -> Result<Option<Option<String>>, Failure> {
         let again = async {
             tokio::time::sleep(ASK_AGAIN_AFTER).await;
             self.ask(&self.clients[1], question.to_string()).await
         };
         let first = self.ask(&self.clients[0], question.to_string());
-        let ((mut stream, mut text), _) = future::select_ok([first.boxed(), again.boxed()])
-            .await
-            .map_err(explain)?;
+        let ((mut stream, mut text), _) = future::select_ok([first.boxed(), again.boxed()]).await?;
         loop {
             match self.read(&text) {
                 Reply::Nothing => return Ok(Some(None)),
@@ -128,22 +134,23 @@ impl Prompter {
                 Reply::Written(answer, _) if !answer.is_empty() => show(answer),
                 Reply::Written(..) | Reply::Unclear => {}
             }
-            let Some(delta) = next_text(&mut stream).await.map_err(explain)? else {
+            let Some(delta) = next_text(&mut stream).await? else {
                 break;
             };
             text.push_str(&delta);
         }
 
-        let message = stream
-            .final_message()
-            .await
-            .map_err(|e| explain(e.into()))?;
-        match message.stop_reason {
-            Some(StopReason::Refusal) => {
-                return Err("Claude відмовився відповідати на це.".into());
-            }
-            Some(StopReason::MaxTokens) => return Err("Відповідь обірвалася.".into()),
-            _ => {}
+        let message = stream.final_message().await.map_err(Error::from)?;
+        let refused = match message.stop_reason {
+            Some(StopReason::Refusal) => Some("Claude відмовився відповідати на це."),
+            Some(StopReason::MaxTokens) => Some("Відповідь обірвалася."),
+            _ => None,
+        };
+        if let Some(reason) = refused {
+            return Err(Failure {
+                reason: reason.into(),
+                is_passing: false,
+            });
         }
         // The line break shows that the first line is complete.
         text.push('\n');
@@ -174,29 +181,19 @@ impl Prompter {
             let answer = answer.strip_prefix(TALK).unwrap_or(answer);
             return split_source(answer.trim_start_matches(quote));
         }
-        if code.trim_start().starts_with('0') {
-            return Reply::Nothing;
-        }
-        let (line, complete) = match code.split_once('\n') {
-            Some((line, _)) => (line, true),
-            None => (code, false),
+        // Two questions can differ in their last word only, so the whole line is needed.
+        let Some((line, _)) = code.split_once('\n') else {
+            return Reply::Unclear;
         };
         let line = simplified(line);
-        let mut same = self
-            .answers
-            .iter()
-            .filter(|answer| simplified(&answer.question).starts_with(&line));
-        match (same.next(), same.next()) {
-            // A few words are enough, and the rest needn't be waited for.
-            (Some(answer), None) if complete || line.split(' ').count() > 3 => {
-                Reply::Prepared(answer)
-            }
-            _ if complete => self.copied(&line).map_or(Reply::Unknown, Reply::Prepared),
-            _ => Reply::Unclear,
+        match self.copied(&line) {
+            Some(answer) => Reply::Prepared(answer),
+            None if line.starts_with('0') => Reply::Nothing,
+            None => Reply::Unknown,
         }
     }
 
-    /// Finds a question that was copied with a slip of a letter or two. A line that is only alike
+    /// Finds the question that was copied, perhaps with a slip of a letter or two. A line that is only alike
     /// isn't enough: "Що таке базова мережа" is close to "Що таке маркування мережі".
     fn copied(&self, line: &str) -> Option<&Answer> {
         let wanted = triples(line);
@@ -227,6 +224,8 @@ impl Prompter {
         let mut stream = client
             .messages()
             .create_stream(self.params(question, ANSWERING_TOKENS))
+            .total_timeout(BEGINS_WITHIN)
+            .read_timeout(LONGEST_PAUSE)
             .accumulate()
             .await?;
         let text = next_text(&mut stream).await?.unwrap_or_default();
@@ -252,6 +251,21 @@ async fn next_text(stream: &mut MessageStream) -> Result<Option<String>, Error> 
     Ok(None)
 }
 
+struct Failure {
+    reason: String,
+    /// Asking once more may help.
+    is_passing: bool,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self {
+            is_passing: error.is_retryable(),
+            reason: explain(error),
+        }
+    }
+}
+
 enum Reply<'a> {
     /// Too short to tell yet.
     Unclear,
@@ -265,11 +279,14 @@ enum Reply<'a> {
 }
 
 /// Takes the source line off an answer. It comes last, so it can be cut short while it is being
-/// written.
+/// written. Any other line that starts with `@` belongs to the answer, such as one of code.
 fn split_source(written: &str) -> Reply<'_> {
-    match written.split_once("\n@") {
-        Some((answer, source)) => Reply::Written(answer.trim_end(), Some(source.trim())),
-        None => Reply::Written(written.trim_end(), None),
+    let written = written.trim_end();
+    match written.rsplit_once('\n') {
+        Some((answer, last)) if last.starts_with('@') => {
+            Reply::Written(answer.trim_end(), Some(last[1..].trim()))
+        }
+        _ => Reply::Written(written, None),
     }
 }
 

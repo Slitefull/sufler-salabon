@@ -75,11 +75,18 @@ pub async fn learn(
         }
         _ => {}
     }
-    let lesson: Lesson = message
+    let mut lesson: Lesson = message
         .parse_output()
         .map_err(|_| "Claude повернув зіпсовану відповідь. Спробуй ще раз.".to_string())?;
     if lesson.answers.is_empty() {
         return Err("У цих файлах не знайшлося, про що питати.".into());
+    }
+    // Live answers find their parts by lines.
+    for answer in &mut lesson.answers {
+        let parts = [&mut answer.question, &mut answer.opening];
+        for text in parts.into_iter().chain(&mut answer.points) {
+            *text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
     }
     Ok(lesson)
 }

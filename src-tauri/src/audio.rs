@@ -1,112 +1,157 @@
 //! Listens to what the computer plays, which is the other side of the call.
 //! The microphone is never opened.
 
-use std::{f64::consts::PI, sync::mpsc, time::Duration};
+use std::{
+    f64::consts::PI,
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    time::Duration,
+};
 
 use cpal::{
-    ErrorKind, SampleFormat,
+    DeviceId, ErrorKind, SampleFormat,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// All that speech recognition needs. The computer's own 48 kHz would triple the traffic, and a
 /// slow connection falls behind with that.
-const SPEECH_RATE: u32 = 16_000;
+pub const SAMPLE_RATE: u32 = 16_000;
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+/// How often to look whether the sound still comes from the device that plays the call.
+const CHECK_EVERY: Duration = Duration::from_millis(500);
 
 pub enum Sound {
     /// One channel, samples from -1 to 1.
     Samples(Vec<f32>),
+    /// Nothing can be heard for now. The source keeps trying.
     Failed(String),
+    /// Sound comes again after a failure.
+    Restored,
 }
 
-/// An open sound stream. It closes when this is dropped.
+/// The sound of the computer. It follows the system to other headphones or speakers, and closes
+/// when this is dropped.
 pub struct Source {
-    pub sample_rate: u32,
     pub sound: UnboundedReceiver<Sound>,
     /// The thread that owns the stream waits on the other end of this.
-    pub _open: mpsc::Sender<()>,
+    pub _open: Sender<()>,
 }
 
 impl Source {
-    /// Returns once sound is being captured, or with the reason it can't be.
-    pub fn open() -> Result<Self, String> {
+    pub fn open() -> Self {
         let (sender, sound) = unbounded_channel();
-        let (ready, opened) = mpsc::channel();
         let (open, closed) = mpsc::channel();
+        // Streams can't move between threads on every system, so one thread opens and closes them.
+        std::thread::spawn(move || keep_open(&sender, &closed));
+        Self { sound, _open: open }
+    }
+}
 
-        // Streams can't move between threads on every system, so one thread opens and closes it.
-        std::thread::spawn(move || match open_stream(sender) {
-            Ok((stream, sample_rate)) => {
-                let _ = ready.send(Ok(sample_rate));
-                let _ = closed.recv();
-                drop(stream);
+fn keep_open(sender: &UnboundedSender<Sound>, closed: &Receiver<()>) {
+    let mut failed = false;
+    loop {
+        let pause = match OpenStream::new(sender) {
+            Ok(stream) => {
+                if std::mem::take(&mut failed) {
+                    let _ = sender.send(Sound::Restored);
+                }
+                while !stream.is_over() {
+                    if is_closed(closed, CHECK_EVERY) {
+                        return;
+                    }
+                }
+                Duration::ZERO
             }
-            Err(error) => {
-                let _ = ready.send(Err(error));
+            Err(reason) => {
+                failed = true;
+                let _ = sender.send(Sound::Failed(reason));
+                RETRY_AFTER
             }
-        });
+        };
+        if is_closed(closed, pause) {
+            return;
+        }
+    }
+}
 
-        let sample_rate = opened
-            .recv()
-            .map_err(|_| "Не вдалося відкрити системний звук.".to_string())??;
+fn is_closed(closed: &Receiver<()>, wait: Duration) -> bool {
+    closed.recv_timeout(wait) != Err(RecvTimeoutError::Timeout)
+}
+
+struct OpenStream {
+    device: Option<DeviceId>,
+    failure: Receiver<()>,
+    _stream: cpal::Stream,
+}
+
+impl OpenStream {
+    fn new(sender: &UnboundedSender<Sound>) -> Result<Self, String> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or("Не знайшов динаміків чи навушників.")?;
+        let id = device.id().ok();
+        let config = device
+            .default_loopback_config()
+            .map_err(|e| format!("Цей пристрій не дає слухати системний звук: {e}"))?;
+        if config.sample_format() != SampleFormat::F32 {
+            return Err(format!(
+                "Непідтримуваний формат звуку: {}",
+                config.sample_format()
+            ));
+        }
+
+        let channels = usize::from(config.channels());
+        let mut resampler = Resampler::new(config.sample_rate(), SAMPLE_RATE);
+        let sender = sender.clone();
+        let (failed, failure) = mpsc::channel();
+
+        let stream = device
+            .build_loopback_stream::<f32, _, _>(
+                config.into(),
+                move |samples, _| {
+                    let mono = to_mono(samples, channels);
+                    let _ = sender.send(Sound::Samples(resampler.process(&mono)));
+                },
+                move |error| match error.kind() {
+                    ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {}
+                    _ => {
+                        let _ = failed.send(());
+                    }
+                },
+                Some(OPEN_TIMEOUT),
+            )
+            .map_err(|e| format!("Не вдалося відкрити системний звук: {e}"))?;
+        stream
+            .start()
+            .map_err(|e| format!("Не вдалося почати слухати: {e}"))?;
         Ok(Self {
-            sample_rate,
-            sound,
-            _open: open,
+            device: id,
+            failure,
+            _stream: stream,
         })
     }
-}
 
-fn open_stream(sender: UnboundedSender<Sound>) -> Result<(cpal::Stream, u32), String> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or("Не знайшов динаміків чи навушників.")?;
-    let config = device
-        .default_loopback_config()
-        .map_err(|e| format!("Цей пристрій не дає слухати системний звук: {e}"))?;
-    if config.sample_format() != SampleFormat::F32 {
-        return Err(format!(
-            "Непідтримуваний формат звуку: {}",
-            config.sample_format()
-        ));
+    /// The stream broke, or the system now plays through another device. A stream stays with its
+    /// device and would hear nothing any more, without an error.
+    fn is_over(&self) -> bool {
+        let current = cpal::default_host()
+            .default_output_device()
+            .and_then(|device| device.id().ok());
+        self.failure.try_recv().is_ok() || (current.is_some() && current != self.device)
     }
-
-    let channels = usize::from(config.channels());
-    let sample_rate = config.sample_rate().min(SPEECH_RATE);
-    let mut resampler = Resampler::new(config.sample_rate(), sample_rate);
-    let failures = sender.clone();
-
-    let stream = device
-        .build_loopback_stream::<f32, _, _>(
-            config.into(),
-            move |samples, _| {
-                let mono = to_mono(samples, channels);
-                let _ = sender.send(Sound::Samples(resampler.process(&mono)));
-            },
-            move |error| match error.kind() {
-                ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {}
-                _ => {
-                    let _ = failures.send(Sound::Failed(error.to_string()));
-                }
-            },
-            Some(OPEN_TIMEOUT),
-        )
-        .map_err(|e| format!("Не вдалося відкрити системний звук: {e}"))?;
-    stream
-        .start()
-        .map_err(|e| format!("Не вдалося почати слухати: {e}"))?;
-    Ok((stream, sample_rate))
 }
 
+/// A call plays through two channels at most. If the device has more, the silent ones must not make
+/// it quieter.
 fn to_mono(samples: &[f32], channels: usize) -> Vec<f32> {
     samples
         .chunks_exact(channels)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+        .map(|frame| frame.iter().sum::<f32>() / channels.min(2) as f32)
         .collect()
 }
 
-/// Lowers the sample rate. Sounds that are too high for the new rate are filtered out first,
+/// Changes the sample rate. Sounds that are too high for the new rate are filtered out first,
 /// or they would come back as noise.
 struct Resampler {
     /// How far the input moves with each output sample: whole samples and parts of one.
@@ -127,7 +172,7 @@ impl Resampler {
         let filters = if from == to {
             vec![vec![1.0]]
         } else {
-            let cutoff = 0.92 * f64::from(to) / f64::from(from);
+            let cutoff = 0.92 * (f64::from(to) / f64::from(from)).min(1.0);
             (0..parts)
                 .map(|part| low_pass(cutoff, part as f64 / parts as f64))
                 .collect()
@@ -215,6 +260,7 @@ mod tests {
     fn mono_is_the_average_of_the_channels() {
         assert_eq!(to_mono(&[1.0, 0.0, -0.5, -0.5], 2), [0.5, -0.5]);
         assert_eq!(to_mono(&[0.25, 0.75], 1), [0.25, 0.75]);
+        assert_eq!(to_mono(&[0.5, 0.25, 0.0, 0.0, 0.0, 0.0], 6), [0.375]);
     }
 
     /// A second of a tone after resampling to 16 kHz in uneven pieces, without its edges.
@@ -222,7 +268,7 @@ mod tests {
         let tone: Vec<f32> = (0..rate)
             .map(|n| (2.0 * PI * frequency * f64::from(n) / f64::from(rate)).sin() as f32)
             .collect();
-        let mut resampler = Resampler::new(rate, SPEECH_RATE);
+        let mut resampler = Resampler::new(rate, SAMPLE_RATE);
         let mut output = Vec::new();
         for piece in tone.chunks(479) {
             output.extend(resampler.process(piece));
@@ -237,8 +283,10 @@ mod tests {
 
     #[test]
     fn resampling_keeps_speech_and_drops_what_is_too_high() {
-        for rate in [44_100, 48_000, 96_000] {
-            for frequency in [200.0, 1_000.0, 6_000.0] {
+        // A headset plays at 8 kHz while its microphone is on.
+        for rate in [8_000, 44_100, 48_000, 96_000] {
+            let highest = f64::from(rate).min(16_000.0) * 0.375;
+            for frequency in [200.0, 1_000.0, highest] {
                 let tone = resampled_tone(rate, frequency);
                 assert!((0.95..1.02).contains(&peak(&tone)), "{rate} {frequency}");
                 let crossings = tone
@@ -247,7 +295,9 @@ mod tests {
                 let expected = frequency * tone.len() as f64 / 16_000.0;
                 assert!((crossings.count() as f64 - expected).abs() <= 1.0);
             }
-            assert!(peak(&resampled_tone(rate, 10_000.0)) < 0.01, "{rate}");
+            if rate > SAMPLE_RATE {
+                assert!(peak(&resampled_tone(rate, 10_000.0)) < 0.01, "{rate}");
+            }
         }
         let samples = [0.1, -0.7, 0.3];
         assert_eq!(Resampler::new(16_000, 16_000).process(&samples), samples);

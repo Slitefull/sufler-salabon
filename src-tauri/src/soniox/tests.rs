@@ -124,14 +124,14 @@ async fn a_dropped_stream_goes_on_where_it_stopped() {
     let client = async {
         let mut stream = Stream::open(&url, "key", 16_000, None).await.unwrap();
         for number in 1..=4 {
-            stream.send_audio(vec![number]).await.unwrap();
+            stream.send_audio(&[number]).await.unwrap();
         }
         assert!(!stream.can_resume());
         assert_eq!(stream.next().await.unwrap().seq, Some(1));
         read.send(()).unwrap();
         assert!(matches!(stream.next().await, Err(Error::Lost(_))));
         stream.resume().await.unwrap();
-        stream.send_audio(vec![5]).await.unwrap();
+        stream.send_audio(&[5]).await.unwrap();
         assert_eq!(stream.next().await.unwrap().seq, Some(2));
         assert_eq!(stream.offer.unwrap().token, "two");
     };
@@ -181,7 +181,7 @@ async fn a_silent_connection_is_noticed() {
     };
     let client = async {
         let mut stream = Stream::open(&url, "key", 16_000, None).await.unwrap();
-        stream.send_audio(vec![1]).await.unwrap();
+        stream.send_audio(&[1]).await.unwrap();
         // The offer comes first, and pings make sense only after it.
         let mut answered = false;
         while !answered {

@@ -2,6 +2,7 @@
 //! and everything that happens is reported to the window.
 
 use std::{
+    convert::Infallible,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -13,17 +14,24 @@ use tokio::{
 };
 
 use crate::{
-    audio::{Sound, Source, append_pcm, peak},
+    audio::{SAMPLE_RATE, Sound, Source, append_pcm, peak},
     claude::{Prompter, Turn},
     material::Lesson,
-    soniox::{self, Stream, Transcript},
+    soniox::{self, Heard, Stream, Transcript},
 };
 
+#[cfg(test)]
+mod tests;
+
 const TICK: Duration = Duration::from_millis(100);
+/// The size of one tick in 16-bit samples.
+const TICK_BYTES: usize = SAMPLE_RATE as usize / 10 * 2;
+/// The pause after the first failure. It gets longer with each one, up to `MAX_FAILURES`.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+/// A call that never worked ends after this many. One that did goes on until the user ends it.
 const MAX_FAILURES: u32 = 5;
 /// A connection that lasted this long was a working one.
-const WORKED: Duration = Duration::from_secs(30);
+const WORKED: Duration = Duration::from_secs(15);
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -56,6 +64,10 @@ pub enum Event {
     Reconnecting {
         reason: String,
     },
+    /// The computer's sound can't be heard for now.
+    NoSound {
+        reason: String,
+    },
     Stopped {
         reason: String,
     },
@@ -74,75 +86,66 @@ pub struct Call<R> {
 
 impl<R: Report> Call<R> {
     /// Runs until something fails for good. To end the call, drop the future.
-    pub async fn run(self, open: impl Fn() -> Result<Source, String> + Clone + Send + 'static) {
+    pub async fn run(self, source: Source) {
         let warm_up = self.prompter.warm_up();
         let reason = tokio::select! {
-            reason = self.listen(open) => reason,
+            reason = self.listen(source) => reason,
             Err(reason) = warm_up => reason,
         };
         (self.report)(Event::Stopped { reason });
     }
 
-    /// Keeps a session going and returns why that is no longer possible.
-    async fn listen(
-        &self,
-        open: impl Fn() -> Result<Source, String> + Clone + Send + 'static,
-    ) -> String {
+    /// Keeps a stream of speech going and returns why that is no longer possible.
+    async fn listen(&self, mut source: Source) -> String {
         let mut dialogue = Dialogue {
             transcript: Transcript::default(),
             turns: Arc::default(),
             answers: JoinSet::new(),
         };
+        let mut worked = false;
         let mut failures = 0;
         loop {
             let started = Instant::now();
-            let reason = match self.session(open.clone(), &mut dialogue).await {
+            let Err(error) = self.exchange(&mut source, &mut dialogue).await;
+            let lasted = started.elapsed() > WORKED;
+            let reason = match error {
                 soniox::Error::Fatal(reason) => return reason,
-                soniox::Error::Lost(reason) => reason,
+                soniox::Error::Refused(reason) if !lasted => return reason,
+                soniox::Error::Refused(reason) | soniox::Error::Lost(reason) => reason,
             };
-            if started.elapsed() > WORKED {
+            if lasted {
+                worked = true;
                 failures = 0;
             }
             failures += 1;
-            if failures == MAX_FAILURES {
+            if failures == MAX_FAILURES && !worked {
                 return reason;
             }
+            if let Some(heard) = dialogue.transcript.cut_off() {
+                self.hear(&mut dialogue, heard);
+            }
             (self.report)(Event::Reconnecting { reason });
-            tokio::time::sleep(RETRY_AFTER).await;
+            tokio::time::sleep(RETRY_AFTER * failures.min(MAX_FAILURES)).await;
         }
     }
 
-    /// One sound stream with one connection. Returns when either breaks.
-    async fn session(
-        &self,
-        open: impl Fn() -> Result<Source, String> + Send + 'static,
-        dialogue: &mut Dialogue,
-    ) -> soniox::Error {
-        match self.exchange(open, dialogue).await {
-            Ok(never) => match never {},
-            Err(error) => error,
-        }
-    }
-
+    /// One stream of speech. Returns when it is lost.
     async fn exchange(
         &self,
-        open: impl Fn() -> Result<Source, String> + Send + 'static,
+        source: &mut Source,
         dialogue: &mut Dialogue,
-    ) -> Result<std::convert::Infallible, soniox::Error> {
-        let mut source = tokio::task::spawn_blocking(open)
-            .await
-            .map_err(|e| soniox::Error::Fatal(e.to_string()))?
-            .map_err(soniox::Error::Lost)?;
+    ) -> Result<Infallible, soniox::Error> {
+        // What was played without a connection is too old by now.
+        while source.sound.try_recv().is_ok() {}
         let mut speech = Stream::open(
             &self.soniox_url,
             &self.soniox_key,
-            source.sample_rate,
+            SAMPLE_RATE,
             Some(&self.lesson),
         )
         .await?;
         (self.report)(Event::Listening);
 
-        let silence = vec![0; silence_bytes(source.sample_rate)];
         let mut pcm = Vec::new();
         let mut level = 0.0_f32;
         let mut quiet_ticks = 0;
@@ -151,25 +154,22 @@ impl<R: Report> Call<R> {
 
         loop {
             let step = tokio::select! {
-                sound = source.sound.recv() => match sound {
-                    Some(Sound::Samples(samples)) => {
-                        level = level.max(peak(&samples));
-                        append_pcm(&mut pcm, &samples);
-                        Ok(())
+                sound = source.sound.recv() => {
+                    match sound {
+                        Some(Sound::Samples(samples)) => {
+                            level = level.max(peak(&samples));
+                            append_pcm(&mut pcm, &samples);
+                        }
+                        // The stream goes on with silence, which ends the phrase that was heard.
+                        Some(Sound::Failed(reason)) => (self.report)(Event::NoSound { reason }),
+                        Some(Sound::Restored) => (self.report)(Event::Listening),
+                        None => return Err(soniox::Error::Fatal("Звук перестав надходити.".into())),
                     }
-                    Some(Sound::Failed(reason)) => return Err(soniox::Error::Lost(reason)),
-                    None => return Err(soniox::Error::Lost("Звук перестав надходити.".into())),
-                },
+                    Ok(())
+                }
                 response = speech.next() => response.map(|response| {
                     for heard in dialogue.transcript.feed(response) {
-                        (self.report)(Event::Heard {
-                            id: heard.id,
-                            text: heard.text.clone(),
-                            done: heard.done,
-                        });
-                        if heard.done {
-                            self.answer(dialogue, heard.id, heard.text);
-                        }
+                        self.hear(dialogue, heard);
                     }
                 }),
                 _ = tick.tick() => {
@@ -178,11 +178,11 @@ impl<R: Report> Call<R> {
                     // is only noticed if silence arrives.
                     quiet_ticks = if pcm.is_empty() { quiet_ticks + 1 } else { 0 };
                     if quiet_ticks >= 2 {
-                        pcm.extend_from_slice(&silence);
+                        pcm.extend_from_slice(&[0; TICK_BYTES]);
                     }
                     match speech.check().await {
                         Ok(()) if !pcm.is_empty() => {
-                            speech.send_audio(std::mem::take(&mut pcm)).await
+                            speech.send_audio(&std::mem::take(&mut pcm)).await
                         }
                         checked => checked,
                     }
@@ -198,6 +198,17 @@ impl<R: Report> Call<R> {
                 }
                 step => step?,
             }
+        }
+    }
+
+    fn hear(&self, dialogue: &mut Dialogue, heard: Heard) {
+        (self.report)(Event::Heard {
+            id: heard.id,
+            text: heard.text.clone(),
+            done: heard.done,
+        });
+        if heard.done {
+            self.answer(dialogue, heard.id, heard.text);
         }
     }
 
@@ -245,286 +256,4 @@ struct Dialogue {
     turns: Arc<Mutex<Vec<Turn>>>,
     /// Unfinished answers stop when this is dropped.
     answers: JoinSet<()>,
-}
-
-/// The size of one tick of silence in 16-bit samples.
-fn silence_bytes(sample_rate: u32) -> usize {
-    (f64::from(sample_rate) * TICK.as_secs_f64()) as usize * 2
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::mpsc;
-
-    use anthropic::{
-        transport::mock::MockHttpClient,
-        types::{messages::Message as Reply, shared::ErrorType},
-    };
-    use futures_util::{SinkExt, StreamExt};
-    use serde_json::{Value, json};
-    use tokio::{
-        net::{TcpListener, TcpStream},
-        sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        time::timeout,
-    };
-    use tokio_tungstenite::{
-        WebSocketStream,
-        tungstenite::{
-            Message,
-            handshake::server::{Request, Response},
-        },
-    };
-
-    use super::*;
-    use crate::claude::tests::material;
-
-    /// Stands in for Soniox on this computer.
-    struct Server(TcpListener);
-
-    impl Server {
-        async fn start() -> (Self, String) {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("ws://{}", listener.local_addr().unwrap());
-            (Self(listener), url)
-        }
-
-        /// Accepts a connection and returns it with its key and first message.
-        async fn accept(&self) -> (WebSocketStream<TcpStream>, String, Value) {
-            let (stream, _) = self.0.accept().await.unwrap();
-            let mut key = String::new();
-            let mut socket = tokio_tungstenite::accept_hdr_async(
-                stream,
-                |request: &Request, reply: Response| {
-                    key = request.headers()["authorization"].to_str().unwrap().into();
-                    Ok(reply)
-                },
-            )
-            .await
-            .unwrap();
-            let first = socket.next().await.unwrap().unwrap().into_text().unwrap();
-            (socket, key, serde_json::from_str(&first).unwrap())
-        }
-    }
-
-    async fn say(socket: &mut WebSocketStream<TcpStream>, tokens: &[(&str, bool)]) {
-        let tokens: Vec<_> = tokens
-            .iter()
-            .map(|(text, is_final)| json!({ "text": text, "is_final": is_final }))
-            .collect();
-        let message = json!({ "tokens": tokens }).to_string();
-        socket.send(Message::text(message)).await.unwrap();
-    }
-
-    fn call(url: String, mock: &MockHttpClient) -> (Call<impl Report>, UnboundedReceiver<Event>) {
-        let (sender, events) = unbounded_channel();
-        let material = material();
-        let call = Call {
-            soniox_url: url,
-            soniox_key: "secret".into(),
-            lesson: material.learned.clone().unwrap().lesson,
-            prompter: Arc::new(Prompter::new([mock.client(), mock.client()], &material)),
-            report: move |event| {
-                let _ = sender.send(event);
-            },
-        };
-        (call, events)
-    }
-
-    type Player = Arc<Mutex<Option<UnboundedSender<Sound>>>>;
-
-    /// A sound source that plays what the test sends.
-    fn source() -> (
-        impl Fn() -> Result<Source, String> + Clone + Send + 'static,
-        Player,
-    ) {
-        let player = Arc::new(Mutex::new(None));
-        let open = {
-            let player = player.clone();
-            move || {
-                let (sender, sound) = unbounded_channel();
-                *player.lock().unwrap() = Some(sender);
-                Ok(Source {
-                    sample_rate: 16_000,
-                    sound,
-                    _open: mpsc::channel().0,
-                })
-            }
-        };
-        (open, player)
-    }
-
-    async fn next_event(events: &mut UnboundedReceiver<Event>) -> Event {
-        loop {
-            let event = timeout(Duration::from_secs(5), events.recv())
-                .await
-                .expect("an event in time")
-                .expect("the call is running");
-            if !matches!(event, Event::Level { .. }) {
-                return event;
-            }
-        }
-    }
-
-    fn heard(id: u32, text: &str, done: bool) -> Event {
-        Event::Heard {
-            id,
-            text: text.into(),
-            done,
-        }
-    }
-
-    #[tokio::test]
-    async fn a_question_gets_its_prepared_answer() {
-        let (server, url) = Server::start().await;
-        let mock = MockHttpClient::new();
-        mock.push_message(Reply::mock(""));
-        mock.push_message_stream(Reply::mock("#0"));
-        mock.push_message_stream(Reply::mock("# Що таке попит?"));
-        let (call, mut events) = call(url, &mock);
-        let (open, player) = source();
-        let running = tokio::spawn(call.run(open));
-
-        let (mut socket, key, start) = server.accept().await;
-        assert_eq!(key, "Bearer secret");
-        assert_eq!(start["sample_rate"], 16_000);
-        assert_eq!(start["context"]["terms"], json!(["еластичність"]));
-        assert_eq!(next_event(&mut events).await, Event::Listening);
-
-        // Sound arrives as 16-bit samples, and silence is filled in when nothing plays.
-        let samples = Sound::Samples(vec![1.0; 1_600]);
-        let sent = player.lock().unwrap().as_ref().unwrap().send(samples);
-        assert!(sent.is_ok());
-        let loud = [0xff, 0x7f].repeat(1_600);
-        let mut frames = Vec::new();
-        while frames.len() < 4 {
-            if let Message::Binary(frame) = socket.next().await.unwrap().unwrap() {
-                frames.push(frame.to_vec());
-            }
-        }
-        assert!(frames.contains(&loud));
-        assert_eq!(frames.last().unwrap(), &vec![0; 3_200]);
-
-        say(&mut socket, &[("Привіт", true), ("<end>", true)]).await;
-        assert_eq!(next_event(&mut events).await, heard(0, "Привіт", true));
-        assert_eq!(next_event(&mut events).await, Event::NoAnswer { id: 0 });
-
-        say(&mut socket, &[("Що таке", false)]).await;
-        assert_eq!(next_event(&mut events).await, heard(1, "Що таке", false));
-        say(&mut socket, &[("Що таке попит?", true), ("<end>", true)]).await;
-        assert_eq!(
-            next_event(&mut events).await,
-            heard(1, "Що таке попит?", true)
-        );
-        assert_eq!(
-            next_event(&mut events).await,
-            Event::Answer {
-                id: 1,
-                text: "Що таке попит? Ось відповідь.\n- Перше\n- Друге\n@ Лекція, с. 1".into(),
-                done: true
-            }
-        );
-
-        running.abort();
-        let closed = timeout(Duration::from_secs(5), async {
-            while let Some(Ok(_)) = socket.next().await {}
-        });
-        closed.await.expect("ending the call closes the connection");
-        assert!(player.lock().unwrap().as_ref().unwrap().is_closed());
-    }
-
-    #[tokio::test]
-    async fn a_lost_connection_is_opened_again() {
-        let (server, url) = Server::start().await;
-        let mock = MockHttpClient::new();
-        mock.push_message(Reply::mock(""));
-        mock.push_message_stream(Reply::mock("#0"));
-        let (call, mut events) = call(url, &mock);
-        let running = tokio::spawn(call.run(source().0));
-
-        let (socket, _, _) = server.accept().await;
-        assert_eq!(next_event(&mut events).await, Event::Listening);
-        drop(socket);
-        assert!(matches!(
-            next_event(&mut events).await,
-            Event::Reconnecting { .. }
-        ));
-
-        let (mut socket, _, _) = server.accept().await;
-        assert_eq!(next_event(&mut events).await, Event::Listening);
-        say(&mut socket, &[("Далі", true), ("<end>", true)]).await;
-        assert_eq!(next_event(&mut events).await, heard(0, "Далі", true));
-        running.abort();
-    }
-
-    #[tokio::test]
-    async fn a_question_survives_a_dropped_connection() {
-        let (server, url) = Server::start().await;
-        let mock = MockHttpClient::new();
-        mock.push_message(Reply::mock(""));
-        mock.push_message_stream(Reply::mock("#0"));
-        let (call, mut events) = call(url.clone(), &mock);
-        let running = tokio::spawn(call.run(source().0));
-
-        let (mut socket, _, _) = server.accept().await;
-        assert_eq!(next_event(&mut events).await, Event::Listening);
-        let offer = json!({ "type": "reconnect", "reconnect_token": "t", "reconnect_url": url });
-        let offer = Message::text(offer.to_string());
-        socket.send(offer).await.unwrap();
-        say(&mut socket, &[("Що таке", true)]).await;
-        assert_eq!(next_event(&mut events).await, heard(0, "Що таке", false));
-        drop(socket);
-        assert!(matches!(
-            next_event(&mut events).await,
-            Event::Reconnecting { .. }
-        ));
-
-        let (mut socket, key, first) = server.accept().await;
-        assert_eq!(key, "Bearer secret");
-        assert_eq!(first["type"], "reconnect");
-        let taken = json!({ "type": "reconnected", "reconnect_token": "u", "last_request": 0 });
-        let taken = Message::text(taken.to_string());
-        socket.send(taken).await.unwrap();
-        assert_eq!(next_event(&mut events).await, Event::Listening);
-        say(&mut socket, &[(" попит?", true), ("<end>", true)]).await;
-        assert_eq!(
-            next_event(&mut events).await,
-            heard(0, "Що таке попит?", true)
-        );
-        running.abort();
-    }
-
-    #[tokio::test]
-    async fn a_rejected_key_ends_the_call() {
-        let (server, url) = Server::start().await;
-        let mock = MockHttpClient::new();
-        mock.push_message(Reply::mock(""));
-        let (call, mut events) = call(url, &mock);
-        tokio::spawn(call.run(source().0));
-
-        let (mut socket, _, _) = server.accept().await;
-        assert_eq!(next_event(&mut events).await, Event::Listening);
-        let error = json!({ "error_code": 401, "error_message": "bad key" }).to_string();
-        socket.send(Message::text(error)).await.unwrap();
-        assert_eq!(
-            next_event(&mut events).await,
-            Event::Stopped {
-                reason: "Soniox не приймає цей ключ.".into()
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn a_call_without_answers_ends_at_once() {
-        let (_server, url) = Server::start().await;
-        let mock = MockHttpClient::new();
-        mock.push_api_error(401, ErrorType::Authentication, "invalid x-api-key");
-        let (call, mut events) = call(url, &mock);
-        tokio::spawn(call.run(source().0));
-        assert_eq!(
-            next_event(&mut events).await,
-            Event::Stopped {
-                reason: "Claude не приймає цей ключ.".into()
-            }
-        );
-    }
 }

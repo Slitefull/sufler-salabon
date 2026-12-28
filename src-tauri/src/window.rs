@@ -11,7 +11,9 @@ pub fn open(app: &mut App) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     app.set_activation_policy(ActivationPolicy::Accessory);
 
-    let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
+    let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        // On Windows, F5 would load the page again in the middle of a call.
+        .browser_accelerator_keys(false);
     let window = system::prepare(window).build()?;
     #[cfg(windows)]
     system::paint_title_bar(&window)?;

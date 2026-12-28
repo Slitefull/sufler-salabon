@@ -30,6 +30,11 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// up when one takes too long.
 const PING_EVERY: Duration = Duration::from_secs(1);
 const LATE: Duration = Duration::from_millis(2_500);
+/// Sound is sent in pieces of a tenth of a second. A piece either arrives whole or is sent again, so
+/// after an outage one big piece might never get through a slow connection.
+const PIECE: usize = 3_200;
+/// With more pieces on their way than this, old sound is being sent, and replies come later.
+const CATCHING_UP: usize = 30;
 /// The service keeps an interrupted stream for this long.
 const KEPT: Duration = Duration::from_secs(20);
 const RETRY_AFTER: Duration = Duration::from_millis(300);
@@ -38,13 +43,15 @@ const RETRY_AFTER: Duration = Duration::from_millis(300);
 pub enum Error {
     /// Trying again won't help, such as a wrong key.
     Fatal(String),
+    /// The service didn't accept something. If it happens at once, it will happen again.
+    Refused(String),
     Lost(String),
 }
 
 impl Error {
     pub fn into_reason(self) -> String {
         match self {
-            Self::Fatal(reason) | Self::Lost(reason) => reason,
+            Self::Fatal(reason) | Self::Refused(reason) | Self::Lost(reason) => reason,
         }
     }
 }
@@ -143,11 +150,18 @@ impl Stream {
         })
     }
 
-    pub async fn send_audio(&mut self, pcm: Vec<u8>) -> Result<(), Error> {
-        let pcm = Bytes::from(pcm);
-        self.sent += 1;
-        self.unconfirmed.push_back((self.sent, pcm.clone()));
-        send(&mut self.socket, Message::binary(pcm)).await
+    /// After a failure, a resume sends what is left of the sound.
+    pub async fn send_audio(&mut self, pcm: &[u8]) -> Result<(), Error> {
+        let old = self.unconfirmed.len();
+        for piece in pcm.chunks(PIECE) {
+            self.sent += 1;
+            let piece = Bytes::copy_from_slice(piece);
+            self.unconfirmed.push_back((self.sent, piece));
+        }
+        for (_, piece) in self.unconfirmed.range(old..) {
+            send(&mut self.socket, Message::binary(piece.clone())).await?;
+        }
+        Ok(())
     }
 
     /// Notices a dead connection. Call this many times a second.
@@ -161,10 +175,11 @@ impl Stream {
             _ => return Ok(()),
         }
         self.pings += 1;
+        let catching_up = self.unconfirmed.len() > CATCHING_UP;
         self.awaited = Some(Ping {
             id: self.pings,
             sent: self.sent,
-            due: now + LATE,
+            due: now + if catching_up { LATE * 3 } else { LATE },
         });
         self.next_ping = now + PING_EVERY;
         let ping = json!({ "type": "ping", "id": self.pings }).to_string();
@@ -205,10 +220,9 @@ impl Stream {
     /// Goes on over a new connection. The service then sends the responses that were missed, and
     /// gets the sound that it missed.
     pub async fn resume(&mut self) -> Result<(), Error> {
-        let kept_until = self.last_sign + KEPT;
         loop {
             match self.take_over().await {
-                Err(Error::Lost(_)) if self.can_resume() && Instant::now() < kept_until => {
+                Err(Error::Lost(_)) if self.can_resume() && self.last_sign.elapsed() < KEPT => {
                     sleep(RETRY_AFTER).await;
                 }
                 result => return result,
@@ -236,7 +250,7 @@ impl Stream {
             .unwrap_or_else(|_| Err(Error::Lost("Soniox не відповідає.".into())));
         let (socket, reply) = match greeted {
             // This stream is over, but a new one may still work.
-            Err(Error::Fatal(reason)) => {
+            Err(Error::Fatal(reason) | Error::Refused(reason)) => {
                 self.offer = None;
                 return Err(Error::Lost(reason));
             }
@@ -304,8 +318,8 @@ async fn receive(socket: &mut Socket) -> Result<Response, Error> {
 pub async fn check_key(url: &str, key: &str) -> Result<(), String> {
     let check = async {
         let mut stream = Stream::open(url, key, 16_000, None).await?;
-        let silence = vec![0; 16_000 * 2 / 5];
-        stream.send_audio(silence).await?;
+        let silence = [0; 2 * PIECE];
+        stream.send_audio(&silence).await?;
         send(&mut stream.socket, Message::text("")).await?;
         while !stream.next().await?.finished {}
         Ok(())
@@ -325,7 +339,7 @@ fn refused(code: u16, message: Option<String>) -> Error {
     match code {
         401 | 403 => Error::Fatal("Soniox не приймає цей ключ.".into()),
         402 => Error::Fatal("На рахунку Soniox скінчилися гроші.".into()),
-        400 => Error::Fatal(format!("Soniox відхилив запит: {details}")),
+        400 => Error::Refused(format!("Soniox відхилив запит: {details}")),
         _ => Error::Lost(format!("Збій Soniox: {details}")),
     }
 }
@@ -385,6 +399,21 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    /// Ends the utterance when its stream is over, so that what was heard isn't left without an
+    /// answer or joined to the next one.
+    pub fn cut_off(&mut self) -> Option<Heard> {
+        self.settled.clear();
+        let text = std::mem::take(&mut self.shown);
+        (!text.is_empty()).then(|| {
+            self.id += 1;
+            Heard {
+                id: self.id - 1,
+                text,
+                done: true,
+            }
+        })
+    }
+
     pub fn feed(&mut self, response: Response) -> Vec<Heard> {
         let mut heard = Vec::new();
         // Tokens that aren't final are sent again in full every time.

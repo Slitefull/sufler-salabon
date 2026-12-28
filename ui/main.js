@@ -3,6 +3,11 @@ const byId = (id) => document.getElementById(id);
 
 let view;
 let learning = false;
+/** Files are being read. Until all are in, there is nothing complete to learn from. */
+let adding = false;
+
+// macOS draws the window's buttons over the page.
+document.documentElement.classList.toggle("mac", navigator.userAgent.includes("Mac"));
 
 function element(tag, className, ...children) {
   const node = document.createElement(tag);
@@ -24,6 +29,12 @@ function size(chars) {
 }
 
 const answersCount = (count) => plural(count, "відповідь", "відповіді", "відповідей");
+
+/** Keeps the second click of a double click from stopping what the first one has started. */
+function rest(button) {
+  button.disabled = true;
+  setTimeout(() => (button.disabled = false), 1000);
+}
 
 /* Messages */
 
@@ -51,6 +62,8 @@ async function change(command, args, options) {
     render();
     return true;
   } catch (error) {
+    // Puts back a choice that wasn't saved.
+    if (view) render();
     complain(error);
     return false;
   }
@@ -76,7 +89,10 @@ function render() {
 
   // The start menu always offers the next step.
   let state, action, next;
-  if (!files) {
+  if (adding) {
+    [state, action] = ["Суфлер читає файли.", "Показати файли"];
+    next = () => open("material");
+  } else if (!files) {
     [state, action] = ["Додай лекції або перелік питань, і суфлер підготує відповіді.", "Додати матеріал"];
     next = () => open("material");
   } else if (learning) {
@@ -92,7 +108,7 @@ function render() {
       learn();
     };
   } else {
-    [state, action] = ["Усе готово до дзвінка.", "Почати діалог"];
+    [state, action] = [`Усе готово до дзвінка.${inOldLanguage()}`, "Почати діалог"];
     next = startCall;
   }
   byId("home-state").textContent = state;
@@ -111,6 +127,14 @@ function render() {
     form.querySelector("input").placeholder = saved ? "Встав новий, щоб замінити" : "Встав ключ";
   }
   document.querySelector(`[name="language"][value="${view.language}"]`).checked = true;
+}
+
+/** Prepared answers in another language aren't used on a call, and new ones take longer. */
+function inOldLanguage() {
+  if (!view.answers || view.answers_language === view.language) return "";
+  return view.language === "ukrainian"
+    ? " Готові відповіді ще російською. Навчи ще раз, щоб були українською."
+    : " Готові відповіді ще українською. Навчи ще раз, щоб були російською.";
 }
 
 const hiddenSwitch = byId("hidden");
@@ -138,28 +162,34 @@ const learnState = byId("learn-state");
 
 function renderMaterial() {
   byId("material").classList.toggle("has-files", view.files.length > 0);
-  byId("drop-title").textContent = view.files.length
-    ? "Додати ще файл"
-    : "Перетягни файл або вибери";
-  fileInput.disabled = learning;
+  if (!adding) {
+    byId("drop-title").textContent = view.files.length
+      ? "Додати ще файл"
+      : "Перетягни файл або вибери";
+  }
+  fileInput.disabled = learning || adding;
 
   byId("files").replaceChildren(
-    ...view.files.map(({ name, chars }) => {
+    ...view.files.map(({ name, chars, warning }) => {
       const remove = element("button", "icon");
       remove.type = "button";
-      remove.disabled = learning;
+      remove.disabled = learning || adding;
       remove.setAttribute("aria-label", `Прибрати ${name}`);
       remove.innerHTML = '<svg><use href="#i-close" /></svg>';
-      remove.onclick = () => change("remove_file", { name });
+      remove.onclick = async () => {
+        await change("remove_file", { name });
+        fileInput.focus();
+      };
       const title = element("strong", "", name);
-      title.title = name;
-      return element("li", "", element("div", "", title, element("small", "", size(chars))), remove);
+      const details = element("small", "", warning ? `${size(chars)}, ${warning}` : size(chars));
+      return element("li", "", element("div", "", title, details), remove);
     }),
   );
 
   const answers = view.answers ?? [];
   byId("learned").hidden = !answers.length;
   byId("learned-title").textContent = `Суфлер підготував ${answersCount(answers.length)}`;
+  byId("learned-note").textContent = inOldLanguage();
   byId("answers").replaceChildren(
     ...answers.map(({ question, text }) =>
       element("details", "", element("summary", "", question), answerNode(text)),
@@ -169,15 +199,38 @@ function renderMaterial() {
   byId("learn-bar").hidden = !view.files.length;
   learnState.hidden = !learning;
   learnButton.textContent = learning ? "Зупинити" : answers.length ? "Навчити ще раз" : "Навчити суфлера";
-  learnButton.className = learning || answers.length ? "glass" : "primary";
+  learnButton.className = learning || (answers.length && !inOldLanguage()) ? "glass" : "primary";
+  learnButton.hidden = adding;
 }
 
 async function addFiles(files) {
+  if (learning || adding) return;
+  hideToast();
+  adding = true;
+  const messages = [];
   for (const file of files) {
-    const headers = { "file-name": encodeURIComponent(file.name) };
-    const added = await change("add_file", new Uint8Array(await file.arrayBuffer()), { headers });
-    if (!added) return;
+    byId("drop-title").textContent = `Читаю «${file.name}»`;
+    render();
+    try {
+      // macOS may take letters such as "й" apart, and then the name in a source wouldn't match.
+      const name = file.name.normalize("NFC");
+      const headers = { "file-name": encodeURIComponent(name) };
+      const old = view.files.find((known) => known.name === name);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      view = await invoke("add_file", bytes, { headers });
+      const added = view.files.find((known) => known.name === name);
+      if (old && old.chars !== added?.chars) {
+        messages.push(`«${name}» замінено, бо такий файл уже був.`);
+      }
+    } catch (error) {
+      // A folder can't be read, and the reason would be in English.
+      const reason = typeof error === "string" ? error : "Не вдалося прочитати. Папки не підходять.";
+      messages.push(reason.includes(file.name) ? reason : `«${file.name}»: ${reason}`);
+    }
   }
+  adding = false;
+  render();
+  if (messages.length) complain(messages.join("\n"));
 }
 
 fileInput.onchange = async () => {
@@ -188,13 +241,19 @@ fileInput.onchange = async () => {
 // A file dropped past the target would otherwise replace the whole page.
 addEventListener("dragover", (event) => {
   event.preventDefault();
-  drop.classList.toggle("over", !learning && drop.contains(event.target));
+  drop.classList.toggle("over", !learning && !adding && drop.contains(event.target));
 });
 addEventListener("dragleave", () => drop.classList.remove("over"));
 addEventListener("drop", (event) => {
   event.preventDefault();
   drop.classList.remove("over");
-  if (!learning && !byId("material").hidden) addFiles([...event.dataTransfer.files]);
+  if (!byId("material").hidden) addFiles([...event.dataTransfer.files]);
+});
+
+// A menu is a window of its own, which a screen share shows, and on macOS it can reload the page.
+// In a field it is needed to paste a key.
+addEventListener("contextmenu", (event) => {
+  if (!event.target.closest("input")) event.preventDefault();
 });
 
 async function learn() {
@@ -209,8 +268,11 @@ async function learn() {
   };
   learnState.textContent = "Читаю матеріал, це може тривати кілька хвилин";
   learning = true;
+  rest(learnButton);
   render();
-  await change("learn", { progress });
+  const learned = await change("learn", { progress });
+  // The answers may be ready even if they couldn't be saved.
+  if (!learned) view = await invoke("view");
   learning = false;
   render();
 }
@@ -252,8 +314,10 @@ for (const input of document.querySelectorAll('[name="language"]')) {
 function answerNode(text) {
   const node = element("div", "answer");
   const points = element("ul");
-  for (const line of text.split("\n").map((line) => line.trim())) {
-    if (line.startsWith("@")) {
+  const lines = text.split("\n").map((line) => line.trim());
+  for (const [index, line] of lines.entries()) {
+    // Any other line like this belongs to the answer, such as one of code.
+    if (line.startsWith("@") && index === lines.length - 1) {
       const source = line.slice(1).trim();
       if (!source) continue;
       node.append(element("small", "source", source));
@@ -275,6 +339,7 @@ const liveAction = byId("live-action");
 const liveEmpty = byId("live-empty");
 const bars = [...byId("meter").children];
 const SILENCE_HINT_AFTER = 10_000;
+const EMPTY = "Тут будуть питання співрозмовника і відповіді на них.";
 const WAITING = "Чекаю, що скаже співрозмовник";
 
 /** The running call. Events of any other call are ignored. */
@@ -288,7 +353,10 @@ function setState(text) {
 function setHearing(label, text = "", tone = "") {
   byId("hearing").dataset.tone = tone;
   byId("hearing-label").textContent = label;
-  byId("hearing-text").textContent = text;
+  // Of a long phrase the newest words are the ones to see.
+  const words = byId("hearing-text");
+  words.textContent = text;
+  words.scrollTop = words.scrollHeight;
 }
 
 function showLevel(value) {
@@ -302,14 +370,14 @@ function showLevel(value) {
 
 async function startCall() {
   open("live");
-  const current = { turns: new Map(), newest: -1, started: null, heardSound: false };
+  const current = { turns: new Map(), newest: -1, last: null, started: null, heardSound: false };
   call = current;
   live.classList.add("running");
   byId("live-back").hidden = true;
   liveAction.textContent = "Завершити";
-  liveAction.disabled = false;
+  rest(liveAction);
   byId("live-time").textContent = "";
-  liveEmpty.textContent = "Тут будуть питання співрозмовника і відповіді на них.";
+  liveEmpty.textContent = EMPTY;
   dialogue.replaceChildren(liveEmpty);
   setState("З'єднуюся");
   setHearing("");
@@ -344,9 +412,7 @@ function endCall(reason) {
   live.classList.remove("running");
   byId("live-back").hidden = false;
   liveAction.textContent = "Ще раз";
-  // A double click on "Завершити" would otherwise start a new call and clear the answers.
-  liveAction.disabled = true;
-  setTimeout(() => (liveAction.disabled = false), 1000);
+  rest(liveAction);
   setState(reason ? "Зупинено" : "Завершено");
   showLevel(0);
   if (liveEmpty.isConnected) liveEmpty.textContent = "";
@@ -379,16 +445,17 @@ function showAnswer(id, text) {
   if (shown || id < call.newest) return;
   call.newest = id;
   dialogue.querySelector(".current")?.classList.remove("current");
-  turn.classList.add("current");
+  // Scrolled first, because the animation that begins with the class moves the turn.
   turn.scrollIntoView();
+  turn.classList.add("current");
   settle(id);
 }
 
 /** Clears "thinking" unless something newer has been heard since. */
-function settle(id, message = WAITING, tone = "") {
+function settle(id) {
   if (call.thinking === id) {
     call.thinking = null;
-    setHearing(message, "", tone);
+    setHearing(WAITING);
   }
 }
 
@@ -400,7 +467,10 @@ const handle = {
     setHearing(WAITING);
   },
   level({ value }) {
-    if (value > 0.001) call.heardSound = true;
+    if (value > 0.001 && !call.heardSound) {
+      call.heardSound = true;
+      liveEmpty.textContent = EMPTY;
+    }
     showLevel(value);
   },
   heard({ id, text, done }) {
@@ -413,7 +483,7 @@ const handle = {
     const turn = element("article", "turn", element("p", "question", text));
     call.turns.set(id, turn);
     dialogue.append(turn);
-    call.thinking = id;
+    call.thinking = call.last = id;
     setHearing("Думаю", text, "busy");
   },
   answer({ id, text }) {
@@ -425,17 +495,35 @@ const handle = {
   answerFailed({ id, reason }) {
     // The last good answer stays on screen, because it may still be being read.
     holdStill(() => call.turns.get(id).append(element("p", "failed", reason)));
-    settle(id, reason, "bad");
+    // The turn can be out of sight, so the footer says it too, even over a new phrase.
+    if (id === call.last) {
+      call.thinking = null;
+      setHearing(reason, "", "bad");
+    }
   },
   reconnecting() {
-    setState("З'єднуюся");
-    setHearing("Зв'язок перервався, відновлюю", "", "bad");
-    showLevel(0);
+    interrupted("З'єднуюся", "Зв'язок перервався, відновлюю");
+  },
+  noSound({ reason }) {
+    interrupted("Немає звуку", reason);
   },
   stopped({ reason }) {
     endCall(reason);
   },
 };
 
-renderHidden();
+/** An answer that arrives meanwhile doesn't mean that listening goes on. */
+function interrupted(state, message) {
+  call.thinking = null;
+  setState(state);
+  setHearing(message, "", "bad");
+  showLevel(0);
+}
+
+// If the page was loaded again, what it had started may still be running, and the switch would show
+// "on" whatever the window's state is.
+await Promise.allSettled([invoke("stop_call"), invoke("stop_learning")]);
+hiddenSwitch.checked = true;
+await hiddenSwitch.onchange();
 await change("view");
+if (view?.problem) complain(view.problem);

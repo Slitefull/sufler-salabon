@@ -19,6 +19,8 @@
         "height": 680,
         "minWidth": 360,
         "minHeight": 460,
+        "center": true,
+        "preventOverflow": true,
         "alwaysOnTop": true,
         "visibleOnAllWorkspaces": true,
         "contentProtected": true,

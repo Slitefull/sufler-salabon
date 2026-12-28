@@ -33,7 +33,8 @@ pub fn answering_prompt(material: &Material, answers: &[Answer]) -> String {
         let place = file
             .text
             .strip_prefix('[')
-            .and_then(|text| text.split_once(']'));
+            .and_then(|text| text.split_once(']'))
+            .filter(|(place, _)| place.starts_with("с. ") || place.starts_with("слайд "));
         match place {
             Some((place, _)) => format!("{}, {place}", title(file)),
             None => title(file).to_string(),

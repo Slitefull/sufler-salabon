@@ -1,6 +1,13 @@
-use std::cell::RefCell;
+use std::{cell::RefCell, convert::Infallible};
 
-use anthropic::{transport::mock::MockHttpClient, types::messages::Message};
+use anthropic::{
+    transport::{Body, mock::MockHttpClient},
+    types::messages::Message,
+};
+use futures_util::{StreamExt, stream};
+use serde_json::json;
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::http;
 
 use super::*;
 use crate::{
@@ -35,28 +42,101 @@ async fn a_question_shows_its_prepared_answer() {
 }
 
 #[test]
-fn a_few_words_are_enough_to_choose_an_answer() {
+fn only_the_whole_question_chooses_an_answer() {
     let mut material = material();
     let answers = &mut material.learned.as_mut().unwrap().lesson.answers;
-    answers[0].question = "Як оцінюють точність алгоритму імітації?".into();
-    answers[1].question = "Як оцінюють складність алгоритму імітації?".into();
+    answers[0].question = "Що таке еластичність попиту за ціною?".into();
+    answers[1].question = "0-гіпотеза: що це таке?".into();
     let mock = MockHttpClient::new();
     let prompter = Prompter::new([mock.client(), mock.client()], &material);
     let chosen = |reply: &str| match prompter.read(reply) {
-        Reply::Prepared(answer) => Some(answer.question.clone()),
-        _ => None,
+        Reply::Prepared(answer) => answer.question.clone(),
+        Reply::Unclear => "unclear".into(),
+        Reply::Unknown => "unknown".into(),
+        Reply::Nothing => "nothing".into(),
+        Reply::Written(..) => "written".into(),
     };
-    assert_eq!(chosen("# Як оцінюють"), None);
-    assert_eq!(chosen("# Як оцінюють скл"), None);
-    assert!(
-        chosen("# Як оцінюють складність ал")
-            .unwrap()
-            .contains("складність")
-    );
-    let slip = "# Як оцінюють точність алгоритма імітації?\n";
-    assert!(chosen(slip).unwrap().contains("точність"));
-    let made_up = "# Як оцінюють швидкість алгоритму імітації?\n";
-    assert_eq!(chosen(made_up), None);
+    assert_eq!(chosen("# Що таке еластичність попиту за"), "unclear");
+    let slip = "# Що таке еластичність попита за ціною?\n";
+    assert!(chosen(slip).ends_with("за ціною?"));
+    let made_up = "# Що таке еластичність попиту за доходом?\n";
+    assert_eq!(chosen(made_up), "unknown");
+    assert!(chosen("# 0-гіпотеза: що це таке?\n").starts_with("0-гіпотеза"));
+    assert_eq!(chosen("#0\n"), "nothing");
+}
+
+/// The beginning of a reply, after which the connection stays open and silent.
+fn stuck(text: &str) -> http::Response<Body> {
+    let events = [
+        json!({ "type": "message_start", "message": Message::mock("") }),
+        json!({ "type": "content_block_start", "index": 0,
+                "content_block": { "type": "text", "text": "" } }),
+        json!({ "type": "content_block_delta", "index": 0,
+                "delta": { "type": "text_delta", "text": text } }),
+    ];
+    let events = events.map(|event| {
+        let name = event["type"].as_str().unwrap().to_string();
+        Ok::<_, Infallible>(format!("event: {name}\ndata: {event}\n\n"))
+    });
+    http::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(
+            stream::iter(events).chain(stream::pending()),
+        ))
+        .unwrap()
+}
+
+/// Asks with the time limits of the real client, which the mock's own one would cut to nothing.
+async fn ask_in_time(mock: &MockHttpClient) -> (Result<Option<String>, String>, Duration) {
+    let client = Client::builder()
+        .api_key("test")
+        .http_client(mock.clone())
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let answer = Prompter::new([client.clone(), client], &material())
+        .answer(&[turn(0, "Що таке попит")], |_| {})
+        .await;
+    (answer, started.elapsed())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_gets_stuck_is_asked_for_again() {
+    for beginning in ["#", "#new\nПопит – це"] {
+        let mock = MockHttpClient::new();
+        mock.push_response(stuck(beginning));
+        mock.push_message_stream(Message::mock("#new\nПовна відповідь."));
+        let (answer, time) = ask_in_time(&mock).await;
+        assert_eq!(answer.unwrap().unwrap(), "Повна відповідь.");
+        assert!(time < LONGEST_PAUSE + Duration::from_secs(3), "{time:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_service_is_not_waited_for() {
+    let mock = MockHttpClient::new();
+    for _ in 0..4 {
+        let error = json!({ "type": "error",
+            "error": { "type": "rate_limit_error", "message": "slow down" } });
+        mock.push_response(
+            http::Response::builder()
+                .status(429)
+                .header("retry-after", "45")
+                .body(Body::from(error.to_string()))
+                .unwrap(),
+        );
+    }
+    let (answer, time) = ask_in_time(&mock).await;
+    assert!(answer.unwrap_err().contains("Забагато запитів"));
+    assert!(time < BEGINS_WITHIN, "{time:?}");
+}
+
+#[tokio::test]
+async fn a_line_of_code_is_not_a_source() {
+    let expected = "Анотація стоїть перед методом:\n@Override\npublic String name()\n@ Лекція";
+    let (answer, shown) = reply(&format!("#new\n{expected}")).await;
+    assert_eq!(answer.unwrap().unwrap(), expected);
+    assert!(shown.iter().all(|text| expected.starts_with(text)));
 }
 
 #[tokio::test]

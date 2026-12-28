@@ -13,6 +13,7 @@ anthropic = { version = "0.5.0", features = ["schemars"] }
 # headphones are one device would record the microphone instead of the call.
 # Move to the crates.io release once 0.19 is out.
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "371bcadeaae13d0f8f05a78da10f324c745fa83c" }
+encoding_rs = "0.8.44"
 futures-util = "0.3.34"
 keyring = "4.2.0"
 pdf-extract = "0.12.1"
@@ -32,6 +33,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKWebViewConfiguration", "WKPreferences"] }
 
 [target.'cfg(windows)'.dependencies]
+tauri-plugin-single-instance = "2.5.5"
 windows = { version = "0.62.2", features = ["Win32_Graphics_Dwm"] }
 
 [profile.release]
@@ -42,3 +44,4 @@ strip = "none"
 
 [dev-dependencies]
 anthropic = { version = "0.5.0", features = ["test-util"] }
+tokio = { version = "1.55.1", features = ["test-util"] }

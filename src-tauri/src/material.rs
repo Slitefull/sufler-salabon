@@ -1,6 +1,10 @@
 //! What the prompter has been given and what it has learned from it.
 
-use std::path::Path;
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    path::Path,
+};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -29,6 +33,8 @@ impl Language {
 pub struct File {
     pub name: String,
     pub text: String,
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 // The comments below reach Claude as descriptions of the fields.
@@ -84,24 +90,39 @@ pub struct Material {
 }
 
 impl Material {
-    /// Starts empty if there is nothing readable, because the files can be added again.
-    pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    /// Starts empty if there is nothing readable, and then says what happened to the old material.
+    pub fn load(path: &Path) -> (Self, Option<String>) {
+        let reason = match fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(material) => return (material, None),
+                Err(_) => "файл пошкоджений".to_string(),
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => return (Self::default(), None),
+            Err(error) => error.to_string(),
+        };
+        // The next save would write over it, and the answers were paid for.
+        let aside = path.with_extension("broken.json");
+        let kept = match fs::rename(path, &aside) {
+            Ok(()) => format!(" Старий файл збережено тут: {}", aside.display()),
+            Err(_) => String::new(),
+        };
+        let problem = format!("Не вдалося прочитати збережений матеріал: {reason}.{kept}");
+        (Self::default(), Some(problem))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let failed = |e: std::io::Error| format!("Не вдалося зберегти матеріал: {e}");
         if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder).map_err(failed)?;
+            fs::create_dir_all(folder).map_err(failed)?;
         }
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         // Written aside first, so that a crash can't leave half a file.
         let draft = path.with_extension("tmp");
-        std::fs::write(&draft, bytes).map_err(failed)?;
-        std::fs::rename(&draft, path).map_err(failed)
+        let mut file = fs::File::create(&draft).map_err(failed)?;
+        file.write_all(&bytes).map_err(failed)?;
+        file.sync_all().map_err(failed)?;
+        drop(file);
+        fs::rename(&draft, path).map_err(failed)
     }
 
     /// Adds a file, or replaces the one with the same name.
@@ -145,6 +166,7 @@ mod tests {
         File {
             name: name.into(),
             text: text.into(),
+            warning: None,
         }
     }
 
@@ -194,12 +216,19 @@ mod tests {
     fn survives_a_restart() {
         let folder = std::env::temp_dir().join(format!("sufler-material-{}", std::process::id()));
         let path = folder.join("material.json");
-        assert_eq!(Material::load(&path), Material::default());
+        assert_eq!(Material::load(&path), (Material::default(), None));
         learned().save(&path).unwrap();
-        assert_eq!(Material::load(&path), learned());
-        std::fs::write(&path, "{").unwrap();
-        assert_eq!(Material::load(&path), Material::default());
-        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!(Material::load(&path), (learned(), None));
+
+        // What can't be read isn't written over.
+        fs::write(&path, "{").unwrap();
+        let (material, problem) = Material::load(&path);
+        assert_eq!(material, Material::default());
+        assert!(problem.unwrap().contains("material.broken.json"));
+        material.save(&path).unwrap();
+        let old = fs::read_to_string(folder.join("material.broken.json"));
+        assert_eq!(old.unwrap(), "{");
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

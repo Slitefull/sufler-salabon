@@ -20,6 +20,7 @@ pub fn material() -> Material {
         files: vec![File {
             name: "Лекція.pdf".into(),
             text: "[с. 1]\nПопит залежить від ціни.".into(),
+            warning: None,
         }],
         learned: Some(Learned {
             language: Language::Ukrainian,
