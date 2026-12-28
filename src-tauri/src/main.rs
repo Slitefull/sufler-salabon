@@ -1,0 +1,287 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod call;
+mod claude;
+mod documents;
+mod keys;
+mod material;
+mod soniox;
+mod window;
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use serde::Serialize;
+use tauri::{
+    Manager, State, WebviewWindow,
+    async_runtime::JoinHandle,
+    ipc::{Channel, InvokeBody, Request},
+};
+use tokio::sync::Notify;
+
+use call::{Call, Event};
+use claude::Prompter;
+use keys::Service;
+use material::{File, Language, Learned, Material};
+
+struct App {
+    material_path: PathBuf,
+    material: Mutex<Material>,
+    keys: Mutex<Keys>,
+    stop_learning: Notify,
+    call: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct Keys {
+    claude: Option<String>,
+    soniox: Option<String>,
+}
+
+/// Everything the window shows outside a call.
+#[derive(Serialize)]
+struct View {
+    language: Language,
+    files: Vec<FileView>,
+    answers: Option<Vec<AnswerView>>,
+    claude_key: bool,
+    soniox_key: bool,
+}
+
+#[derive(Serialize)]
+struct FileView {
+    name: String,
+    chars: usize,
+}
+
+#[derive(Serialize)]
+struct AnswerView {
+    question: String,
+    text: String,
+}
+
+impl App {
+    fn view(&self) -> View {
+        let material = self.material.lock().unwrap();
+        let keys = self.keys.lock().unwrap();
+        View {
+            language: material.language,
+            files: material
+                .files
+                .iter()
+                .map(|file| FileView {
+                    name: file.name.clone(),
+                    chars: file.text.chars().count(),
+                })
+                .collect(),
+            answers: material.learned.as_ref().map(|learned| {
+                let answers = learned.lesson.answers.iter();
+                answers
+                    .map(|answer| AnswerView {
+                        question: answer.question.clone(),
+                        text: answer.to_text(),
+                    })
+                    .collect()
+            }),
+            claude_key: keys.claude.is_some(),
+            soniox_key: keys.soniox.is_some(),
+        }
+    }
+
+    /// Changes the material and saves it. If saving fails, nothing changes.
+    fn change_material(
+        &self,
+        change: impl FnOnce(&mut Material) -> Result<(), String>,
+    ) -> Result<View, String> {
+        let mut material = self.material.lock().unwrap();
+        let mut changed = material.clone();
+        change(&mut changed)?;
+        changed.save(&self.material_path)?;
+        *material = changed;
+        drop(material);
+        Ok(self.view())
+    }
+
+    fn claude_key(&self) -> Result<String, String> {
+        let key = self.keys.lock().unwrap().claude.clone();
+        key.ok_or("Спершу додай ключ Claude.".into())
+    }
+
+    fn soniox_key(&self) -> Result<String, String> {
+        let key = self.keys.lock().unwrap().soniox.clone();
+        key.ok_or("Спершу додай ключ Soniox.".into())
+    }
+}
+
+#[tauri::command]
+fn view(app: State<App>) -> View {
+    app.view()
+}
+
+#[tauri::command]
+fn set_hidden(window: WebviewWindow, hidden: bool) -> Result<(), String> {
+    window
+        .set_content_protected(hidden)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_language(app: State<App>, language: Language) -> Result<View, String> {
+    app.change_material(|material| {
+        material.language = language;
+        Ok(())
+    })
+}
+
+/// The body is the file itself, and its name is in a header.
+#[tauri::command(async)]
+fn add_file(app: State<App>, request: Request) -> Result<View, String> {
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Файл не передано.".into());
+    };
+    let name = request
+        .headers()
+        .get("file-name")
+        .and_then(|name| name.to_str().ok())
+        .and_then(|name| {
+            percent_encoding::percent_decode_str(name)
+                .decode_utf8()
+                .ok()
+        })
+        .ok_or("Файл без назви.")?;
+    let text = documents::extract_text(&name, bytes)?;
+    app.change_material(|material| {
+        material.add(File {
+            name: name.into_owned(),
+            text,
+        })
+    })
+}
+
+#[tauri::command]
+fn remove_file(app: State<App>, name: String) -> Result<View, String> {
+    app.change_material(|material| {
+        material.remove(&name);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+async fn learn(app: State<'_, App>, progress: Channel<usize>) -> Result<View, String> {
+    let material = app.material.lock().unwrap().clone();
+    if material.files.is_empty() {
+        return Err("Спершу додай файл.".into());
+    }
+    let client = claude::client(&app.claude_key()?)?;
+    let report = |count| {
+        let _ = progress.send(count);
+    };
+    let lesson = tokio::select! {
+        lesson = claude::learn(&client, &material, report) => lesson?,
+        () = app.stop_learning.notified() => return Ok(app.view()),
+    };
+    app.change_material(|current| {
+        if current.files != material.files {
+            return Err("Файли змінилися під час навчання. Запусти його ще раз.".into());
+        }
+        current.learned = Some(Learned {
+            language: material.language,
+            lesson,
+        });
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn stop_learning(app: State<App>) {
+    app.stop_learning.notify_waiters();
+}
+
+/// Checks the key with the service and only then saves it.
+#[tauri::command]
+async fn save_key(app: State<'_, App>, service: Service, key: String) -> Result<View, String> {
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        return Err("Встав ключ.".into());
+    }
+    match service {
+        Service::Claude => claude::check_key(&claude::client(&key)?).await?,
+        Service::Soniox => soniox::check_key(soniox::URL, &key).await?,
+    }
+    service.store(&key)?;
+    let mut keys = app.keys.lock().unwrap();
+    match service {
+        Service::Claude => keys.claude = Some(key),
+        Service::Soniox => keys.soniox = Some(key),
+    }
+    drop(keys);
+    Ok(app.view())
+}
+
+#[tauri::command]
+fn start_call(app: State<App>, events: Channel<Event>) -> Result<(), String> {
+    let material = app.material.lock().unwrap().clone();
+    let lesson = match &material.learned {
+        Some(learned) => learned.lesson.clone(),
+        None => return Err("Спершу навчи суфлера на матеріалі.".into()),
+    };
+    let key = app.claude_key()?;
+    let clients = [claude::client(&key)?, claude::client(&key)?];
+    let call = Call {
+        soniox_url: soniox::URL.into(),
+        soniox_key: app.soniox_key()?,
+        lesson,
+        prompter: Arc::new(Prompter::new(clients, &material)),
+        report: move |event| {
+            let _ = events.send(event);
+        },
+    };
+    let running = tauri::async_runtime::spawn(call.run(audio::Source::open));
+    if let Some(previous) = app.call.lock().unwrap().replace(running) {
+        previous.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_call(app: State<App>) {
+    if let Some(running) = app.call.lock().unwrap().take() {
+        running.abort();
+    }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let material_path = app.path().app_data_dir()?.join("material.json");
+            app.manage(App {
+                material: Mutex::new(Material::load(&material_path)),
+                material_path,
+                keys: Mutex::new(Keys {
+                    claude: Service::Claude.load(),
+                    soniox: Service::Soniox.load(),
+                }),
+                stop_learning: Notify::new(),
+                call: Mutex::default(),
+            });
+            window::open(app)?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            view,
+            set_hidden,
+            set_language,
+            add_file,
+            remove_file,
+            learn,
+            stop_learning,
+            save_key,
+            start_call,
+            stop_call
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to start Sufler");
+}

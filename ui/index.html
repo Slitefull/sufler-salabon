@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="uk">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <title>Суфлер</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <svg hidden>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="m14.5 5-7 7 7 7" /></symbol>
+      <symbol id="i-next" viewBox="0 0 24 24"><path d="m9.5 5 7 7-7 7" /></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11m0-11-11 11" /></symbol>
+      <symbol id="i-book" viewBox="0 0 24 24">
+        <path d="M12 6.5C10 5 7.2 4.5 4 4.5v13.5c3.2 0 6 .5 8 2 2-1.5 4.8-2 8-2V4.5c-3.2 0-6 .5-8 2Zm0 0V20" />
+      </symbol>
+      <symbol id="i-key" viewBox="0 0 24 24">
+        <circle cx="8" cy="15.5" r="4" /><path d="m11 12.5 8.5-8.5m-4 4 3 3" />
+      </symbol>
+      <symbol id="i-hide" viewBox="0 0 24 24">
+        <path d="M3 5.5h18v11H3zM8.5 20h7M4.5 3l15 16" />
+      </symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24">
+        <path d="M12 15.5V4.5m0 0L7.5 9M12 4.5 16.5 9M4.5 15v4.5h15V15" />
+      </symbol>
+    </svg>
+
+    <div id="toast" class="glass" role="alert" hidden>
+      <p></p>
+      <button type="button" class="icon" aria-label="Закрити">
+        <svg><use href="#i-close" /></svg>
+      </button>
+    </div>
+
+    <main id="home" class="screen">
+      <header class="bar" data-tauri-drag-region="deep"></header>
+      <div class="hero" data-tauri-drag-region="deep">
+        <div id="lens" class="meter glass" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+        <h1 tabindex="-1">Суфлер</h1>
+        <p id="home-state"></p>
+      </div>
+      <nav class="menu glass">
+        <button type="button" class="row" data-open="material">
+          <svg><use href="#i-book" /></svg>
+          <span>Матеріал</span>
+          <small id="menu-material"></small>
+          <svg class="next"><use href="#i-next" /></svg>
+        </button>
+        <button type="button" class="row" data-open="settings">
+          <svg><use href="#i-key" /></svg>
+          <span>Ключі та мова</span>
+          <small id="menu-settings"></small>
+          <svg class="next"><use href="#i-next" /></svg>
+        </button>
+        <label class="row">
+          <svg><use href="#i-hide" /></svg>
+          <span>Ховати вікно</span>
+          <small id="menu-hidden"></small>
+          <input id="hidden" type="checkbox" role="switch" checked />
+        </label>
+      </nav>
+      <button type="button" id="home-action" class="primary"></button>
+    </main>
+
+    <main id="material" class="screen" hidden>
+      <header class="bar" data-tauri-drag-region="deep">
+        <button type="button" class="icon glass" data-open="home" aria-label="Назад">
+          <svg><use href="#i-back" /></svg>
+        </button>
+        <h1 tabindex="-1">Матеріал</h1>
+      </header>
+      <div class="scroll">
+        <label id="drop">
+          <input id="file" type="file" aria-labelledby="drop-title" multiple accept=".pdf,.docx,.pptx,.txt,.md" />
+          <svg><use href="#i-upload" /></svg>
+          <strong id="drop-title"></strong>
+          <small>PDF, DOCX, PPTX, TXT, MD</small>
+        </label>
+        <ul id="files"></ul>
+        <section id="learned" hidden>
+          <h2 id="learned-title"></h2>
+          <div id="answers"></div>
+        </section>
+      </div>
+      <footer id="learn-bar" hidden>
+        <p id="learn-state" class="glass" role="status" hidden></p>
+        <button type="button" id="learn"></button>
+      </footer>
+    </main>
+
+    <main id="settings" class="screen" hidden>
+      <header class="bar" data-tauri-drag-region="deep">
+        <button type="button" class="icon glass" data-open="home" aria-label="Назад">
+          <svg><use href="#i-back" /></svg>
+        </button>
+        <h1 tabindex="-1">Ключі та мова</h1>
+      </header>
+      <div class="scroll">
+        <form class="key" data-service="claude">
+          <h2><label for="claude-key">Claude</label><span class="saved" hidden>Збережено</span></h2>
+          <p>Читає матеріал і пише відповіді. Ключ: platform.claude.com, розділ API keys.</p>
+          <div class="field">
+            <input id="claude-key" type="password" autocomplete="off" spellcheck="false" />
+            <button>Зберегти</button>
+          </div>
+          <p class="error" role="alert" hidden></p>
+        </form>
+        <form class="key" data-service="soniox">
+          <h2><label for="soniox-key">Soniox</label><span class="saved" hidden>Збережено</span></h2>
+          <p>Розпізнає мову співрозмовника. Ключ: console.soniox.com, розділ API keys.</p>
+          <div class="field">
+            <input id="soniox-key" type="password" autocomplete="off" spellcheck="false" />
+            <button>Зберегти</button>
+          </div>
+          <p class="error" role="alert" hidden></p>
+        </form>
+        <fieldset>
+          <legend>Мова відповідей</legend>
+          <p>Питання суфлер розуміє обома мовами.</p>
+          <div class="choice">
+            <label><input type="radio" name="language" value="ukrainian" /><span>Українська</span></label>
+            <label><input type="radio" name="language" value="russian" /><span>Російська</span></label>
+          </div>
+        </fieldset>
+      </div>
+    </main>
+
+    <main id="live" class="screen" hidden>
+      <header class="bar" data-tauri-drag-region="deep">
+        <button type="button" id="live-back" class="icon glass" data-open="home" aria-label="Назад">
+          <svg><use href="#i-back" /></svg>
+        </button>
+        <div id="status" class="glass">
+          <div id="meter" class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+          <h1 id="live-state" tabindex="-1" role="status"></h1>
+          <time id="live-time"></time>
+        </div>
+        <button type="button" id="live-action" class="glass"></button>
+      </header>
+      <div id="dialogue" class="scroll">
+        <p id="live-empty"></p>
+      </div>
+      <footer id="hearing" class="glass">
+        <small id="hearing-label"></small>
+        <p id="hearing-text"></p>
+      </footer>
+    </main>
+  </body>
+</html>

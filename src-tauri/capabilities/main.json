@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "Lets the page's top bar move the window",
+  "windows": ["main"],
+  "permissions": ["core:window:allow-start-dragging", "core:window:allow-internal-toggle-maximize"]
+}

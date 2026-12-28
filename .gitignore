@@ -1,0 +1,9 @@
+# build output
+/src-tauri/target/
+/src-tauri/gen/
+
+# keys
+.env
+.env.*
+
+.DS_Store

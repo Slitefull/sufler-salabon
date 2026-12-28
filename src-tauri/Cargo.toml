@@ -1,0 +1,44 @@
+[package]
+name = "sufler"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anthropic = { version = "0.5.0", features = ["schemars"] }
+# 0.19 adds a separate loopback API. In 0.18 a headset whose microphone and
+# headphones are one device would record the microphone instead of the call.
+# Move to the crates.io release once 0.19 is out.
+cpal = { git = "https://github.com/RustAudio/cpal", rev = "371bcadeaae13d0f8f05a78da10f324c745fa83c" }
+futures-util = "0.3.34"
+keyring = "4.2.0"
+pdf-extract = "0.12.1"
+percent-encoding = "2.3.2"
+quick-xml = "0.43.0"
+schemars = "1.2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+tauri = { version = "2", features = ["macos-private-api"] }
+tokio = { version = "1.55.1", features = ["sync", "time", "macros", "rt"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSObject"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKWebViewConfiguration", "WKPreferences"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Graphics_Dwm"] }
+
+[profile.release]
+# Cargo strips release builds by default. On macOS 27 the stripped macro
+# libraries are misaligned, dlopen rejects them, and the build fails with
+# "can't find crate for ..._derive".
+strip = "none"
+
+[dev-dependencies]
+anthropic = { version = "0.5.0", features = ["test-util"] }
