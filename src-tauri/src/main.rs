@@ -25,7 +25,7 @@ use tokio::sync::Notify;
 use call::{Call, Event};
 use claude::Prompter;
 use keys::Service;
-use material::{File, Language, Learned, Material};
+use material::{Language, Learned, Material};
 
 struct App {
     material_path: PathBuf,
@@ -59,7 +59,18 @@ struct View {
 struct FileView {
     name: String,
     chars: usize,
+    pictures: usize,
+    /// The pictures that Claude couldn't read when it learned.
+    unread: usize,
     warning: Option<String>,
+}
+
+/// How far the learning is.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum Progress {
+    Pictures { done: usize, total: usize },
+    Answers { count: usize },
 }
 
 #[derive(Serialize)]
@@ -79,7 +90,12 @@ impl App {
                 .iter()
                 .map(|file| FileView {
                     name: file.name.clone(),
-                    chars: file.text.chars().count(),
+                    chars: file.full_text().chars().count(),
+                    pictures: file.pictures.len(),
+                    unread: match material.learned {
+                        Some(_) => file.unseen().count(),
+                        None => 0,
+                    },
                     warning: file.warning.clone(),
                 })
                 .collect(),
@@ -160,14 +176,8 @@ fn add_file(app: State<App>, request: Request) -> Result<View, String> {
                 .ok()
         })
         .ok_or("Файл без назви.")?;
-    let extracted = documents::extract_text(&name, bytes)?;
-    app.change_material(|material| {
-        material.add(File {
-            name: name.into_owned(),
-            text: extracted.text,
-            warning: extracted.warning,
-        })
-    })
+    let file = documents::read(&name, bytes)?;
+    app.change_material(|material| material.add(file))
 }
 
 #[tauri::command]
@@ -179,30 +189,46 @@ fn remove_file(app: State<App>, name: String) -> Result<View, String> {
 }
 
 #[tauri::command]
-async fn learn(app: State<'_, App>, progress: Channel<usize>) -> Result<View, String> {
-    let material = app.material.lock().unwrap().clone();
+async fn learn(app: State<'_, App>, progress: Channel<Progress>) -> Result<View, String> {
+    let mut material = app.material.lock().unwrap().clone();
     if material.files.is_empty() {
         return Err("Спершу додай файл.".into());
     }
     let client = claude::client(&app.claude_key()?)?;
-    let report = |count| {
-        let _ = progress.send(count);
+    let report = |progress_so_far| {
+        let _ = progress.send(progress_so_far);
     };
-    let lesson = tokio::select! {
-        lesson = claude::learn(&client, &material, report) => lesson?,
-        () = app.stop_learning.notified() => return Ok(app.view()),
+    let work = async {
+        let keep = |picture: &str, seen: &str| app.material.lock().unwrap().see(picture, seen);
+        let count = |done, total| report(Progress::Pictures { done, total });
+        claude::see(&client, &material.files, keep, count).await?;
+        material = app.material.lock().unwrap().clone();
+        claude::learn(&client, &material, |count| {
+            report(Progress::Answers { count })
+        })
+        .await
+    };
+    let result = tokio::select! {
+        lesson = work => lesson.map(Some),
+        () = app.stop_learning.notified() => Ok(None),
     };
     let mut current = app.material.lock().unwrap();
-    if current.files != material.files {
+    // What has been paid for stays in use even if the rest failed or it can't be saved.
+    if let Ok(Some(lesson)) = &result
+        && current.files == material.files
+    {
+        current.learned = Some(Learned {
+            language: material.language,
+            lesson: lesson.clone(),
+        });
+    }
+    let saved = current.save(&app.material_path);
+    let is_changed = current.files != material.files;
+    drop(current);
+    if result?.is_some() && is_changed {
         return Err("Файли змінилися під час навчання. Запусти його ще раз.".into());
     }
-    current.learned = Some(Learned {
-        language: material.language,
-        lesson,
-    });
-    // The answers were paid for, so they stay in use even if they can't be saved.
-    current.save(&app.material_path)?;
-    drop(current);
+    saved?;
     Ok(app.view())
 }
 

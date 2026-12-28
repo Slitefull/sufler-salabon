@@ -5,13 +5,18 @@ use anthropic::{ApiErrorKind, Client, Error, types::models::ModelListParams};
 use crate::material::{File, Material};
 
 mod learning;
+mod pictures;
 mod prompt;
 mod prompter;
 #[cfg(test)]
 pub mod tests;
 
 pub use learning::learn;
+pub use pictures::see;
 pub use prompter::{Prompter, Turn};
+
+/// Learning happens once, so it goes to the stronger model.
+const LEARNING_MODEL: &str = "claude-opus-5-6";
 
 pub fn client(key: &str) -> Result<Client, String> {
     Client::new(key).map_err(|e| explain(e.into()))
@@ -37,7 +42,13 @@ fn files(material: &Material) -> String {
     material
         .files
         .iter()
-        .map(|file| format!("<file name=\"{}\">\n{}\n</file>", file.name, file.text))
+        .map(|file| {
+            format!(
+                "<file name=\"{}\">\n{}\n</file>",
+                file.name,
+                file.full_text()
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }

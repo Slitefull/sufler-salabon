@@ -170,7 +170,7 @@ function renderMaterial() {
   fileInput.disabled = learning || adding;
 
   byId("files").replaceChildren(
-    ...view.files.map(({ name, chars, warning }) => {
+    ...view.files.map(({ name, chars, pictures, unread, warning }) => {
       const remove = element("button", "icon");
       remove.type = "button";
       remove.disabled = learning || adding;
@@ -181,7 +181,13 @@ function renderMaterial() {
         fileInput.focus();
       };
       const title = element("strong", "", name);
-      const details = element("small", "", warning ? `${size(chars)}, ${warning}` : size(chars));
+      const facts = [
+        size(chars),
+        pictures && plural(pictures, "малюнок", "малюнки", "малюнків"),
+        unread && `не вдалося прочитати: ${unread}`,
+        warning,
+      ];
+      const details = element("small", "", facts.filter(Boolean).join(", "));
       return element("li", "", element("div", "", title, details), remove);
     }),
   );
@@ -263,10 +269,12 @@ async function learn() {
     return;
   }
   const progress = new Channel();
-  progress.onmessage = (count) => {
-    learnState.textContent = `Готово відповідей: ${count}`;
+  const reading = "Читаю матеріал, це може тривати кілька хвилин";
+  progress.onmessage = ({ type, count, done, total }) => {
+    if (type === "answers") learnState.textContent = `Готово відповідей: ${count}`;
+    else learnState.textContent = done < total ? `Дивлюся малюнки: ${done} з ${total}` : reading;
   };
-  learnState.textContent = "Читаю матеріал, це може тривати кілька хвилин";
+  learnState.textContent = reading;
   learning = true;
   rest(learnButton);
   render();

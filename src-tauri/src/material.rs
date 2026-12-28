@@ -6,11 +6,16 @@ use std::{
     path::Path,
 };
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Enough for several textbooks while still fitting in one request to Claude.
 const MAX_CHARS: usize = 1_000_000;
+/// Reading a picture costs about 3 cents.
+const MAX_PICTURES: usize = 100;
+/// Stands in a text where a picture was.
+pub const PICTURE: char = '\u{fffc}';
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -32,9 +37,87 @@ impl Language {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct File {
     pub name: String,
+    /// Has a `PICTURE` for each of the pictures.
     pub text: String,
     #[serde(default)]
     pub warning: Option<String>,
+    #[serde(default)]
+    pub pictures: Vec<Picture>,
+}
+
+/// A picture, or a page of a PDF that holds more than its text.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Picture {
+    /// Such as `image/png`.
+    pub kind: String,
+    /// In Base64.
+    pub data: String,
+    /// What Claude saw in it. Missing until Claude has looked, and empty for a mere decoration.
+    pub seen: Option<String>,
+}
+
+impl Picture {
+    /// `None` for a format that Claude doesn't open.
+    pub fn new(bytes: &[u8]) -> Option<Self> {
+        let kind = match bytes {
+            [0x89, b'P', b'N', b'G', ..] => "image/png",
+            [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+            [b'G', b'I', b'F', b'8', ..] => "image/gif",
+            [
+                b'R',
+                b'I',
+                b'F',
+                b'F',
+                _,
+                _,
+                _,
+                _,
+                b'W',
+                b'E',
+                b'B',
+                b'P',
+                ..,
+            ] => "image/webp",
+            [b'%', b'P', b'D', b'F', ..] => "application/pdf",
+            _ => return None,
+        };
+        Some(Self {
+            kind: kind.into(),
+            data: BASE64_STANDARD.encode(bytes),
+            seen: None,
+        })
+    }
+}
+
+impl File {
+    /// The text with the pictures told in words.
+    pub fn full_text(&self) -> String {
+        let mut pictures = self.pictures.iter();
+        let mut parts = self.text.split(PICTURE);
+        let mut text = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            if let Some(seen) = pictures.next().and_then(|picture| picture.seen.as_deref())
+                && !seen.is_empty()
+            {
+                text.push_str(&format!("\n<picture>\n{seen}\n</picture>\n"));
+            }
+            text.push_str(part);
+        }
+        text
+    }
+
+    /// The pictures that Claude hasn't seen yet, each with the text before and after it.
+    pub fn unseen(&self) -> impl Iterator<Item = (&Picture, &str, &str)> {
+        let places = self.text.match_indices(PICTURE);
+        self.pictures
+            .iter()
+            .zip(places)
+            .filter(|(picture, _)| picture.seen.is_none())
+            .map(|(picture, (place, mark))| {
+                let (before, after) = self.text.split_at(place);
+                (picture, before, &after[mark.len()..])
+            })
+    }
 }
 
 // The comments below reach Claude as descriptions of the fields.
@@ -126,12 +209,30 @@ impl Material {
     }
 
     /// Adds a file, or replaces the one with the same name.
-    pub fn add(&mut self, file: File) -> Result<(), String> {
-        let others: usize = self
-            .files
+    pub fn add(&mut self, mut file: File) -> Result<(), String> {
+        let (old, others): (Vec<_>, Vec<_>) =
+            (self.files.iter()).partition(|existing| existing.name == file.name);
+        let room = others
             .iter()
-            .filter(|existing| existing.name != file.name)
-            .map(|existing| existing.text.chars().count())
+            .map(|other| other.pictures.len())
+            .sum::<usize>();
+        let room = MAX_PICTURES.saturating_sub(room);
+        if file.pictures.len() > room {
+            file.warning = Some(format!(
+                "малюнків забагато, прочитаю перші {room} з {}",
+                file.pictures.len()
+            ));
+            file.pictures.truncate(room);
+        }
+        // What Claude has seen once needn't be paid for again.
+        for picture in &mut file.pictures {
+            let mut known = old.iter().flat_map(|old| &old.pictures);
+            let known = known.find(|known| known.data == picture.data);
+            picture.seen = known.and_then(|known| known.seen.clone());
+        }
+        let others: usize = others
+            .iter()
+            .map(|existing| existing.full_text().chars().count())
             .sum();
         if others + file.text.chars().count() > MAX_CHARS {
             return Err(format!(
@@ -152,6 +253,15 @@ impl Material {
         Ok(())
     }
 
+    /// Keeps what Claude saw in a picture, wherever that picture is.
+    pub fn see(&mut self, data: &str, seen: &str) {
+        for picture in self.files.iter_mut().flat_map(|file| &mut file.pictures) {
+            if picture.data == data {
+                picture.seen = Some(seen.into());
+            }
+        }
+    }
+
     pub fn remove(&mut self, name: &str) {
         self.files.retain(|file| file.name != name);
         self.learned = None;
@@ -167,6 +277,7 @@ mod tests {
             name: name.into(),
             text: text.into(),
             warning: None,
+            pictures: Vec::new(),
         }
     }
 
@@ -198,6 +309,48 @@ mod tests {
         let mut material = learned();
         material.remove("a.txt");
         assert!(material.files.is_empty() && material.learned.is_none());
+    }
+
+    #[test]
+    fn a_picture_is_seen_once() {
+        let picture = |data: &str| Picture {
+            kind: "image/png".into(),
+            data: data.into(),
+            seen: None,
+        };
+        let drawn = |text: &str, pictures: &[&str]| File {
+            pictures: pictures.iter().map(|data| picture(data)).collect(),
+            ..file("a.docx", text)
+        };
+        let mut material = Material::default();
+        material
+            .add(drawn("\u{fffc} і \u{fffc}", &["x", "y"]))
+            .unwrap();
+        material.see("x", "мережа");
+        material.learned = learned().learned;
+        material
+            .add(drawn("\u{fffc} і \u{fffc}", &["x", "y"]))
+            .unwrap();
+        assert!(material.learned.is_some(), "the same file changes nothing");
+
+        material
+            .add(drawn("\u{fffc} та \u{fffc}", &["z", "x"]))
+            .unwrap();
+        assert!(material.learned.is_none());
+        let unseen = material.files[0].unseen();
+        let unseen: Vec<_> = unseen.map(|(picture, ..)| &*picture.data).collect();
+        assert_eq!(unseen, ["z"]);
+        assert!(
+            material.files[0]
+                .full_text()
+                .contains("та \n<picture>\nмережа")
+        );
+
+        let many = vec!["x"; MAX_PICTURES + 1];
+        material.add(drawn("багато", &many)).unwrap();
+        assert_eq!(material.files[0].pictures.len(), MAX_PICTURES);
+        let warning = material.files[0].warning.as_deref();
+        assert_eq!(warning, Some("малюнків забагато, прочитаю перші 100 з 101"));
     }
 
     #[test]

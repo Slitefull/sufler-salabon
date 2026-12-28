@@ -6,7 +6,7 @@ use anthropic::{
 };
 
 use super::*;
-use crate::material::{Answer, Language, Learned, Lesson};
+use crate::material::{Answer, Language, Learned, Lesson, Picture};
 
 pub fn material() -> Material {
     let answer = |question: &str| Answer {
@@ -21,6 +21,7 @@ pub fn material() -> Material {
             name: "Лекція.pdf".into(),
             text: "[с. 1]\nПопит залежить від ціни.".into(),
             warning: None,
+            pictures: Vec::new(),
         }],
         learned: Some(Learned {
             language: Language::Ukrainian,
@@ -67,6 +68,71 @@ async fn learning_counts_answers_as_they_arrive() {
     let question = body["messages"][0]["content"].as_str().unwrap();
     assert!(question.contains("<file name=\"Лекція.pdf\">"));
     assert!(question.ends_with("Prepare the answers in Ukrainian."));
+}
+
+#[tokio::test]
+async fn pictures_are_told_in_words() {
+    let picture = |bytes: &[u8]| Picture::new(bytes).unwrap();
+    let mut file = material().files.remove(0);
+    file.text = "4 завдання\n\u{fffc}\n\u{fffc}\u{fffc}\u{fffc}".into();
+    file.pictures = vec![
+        picture(b"\x89PNG scheme"),
+        picture(b"%PDF page"),
+        picture(b"\x89PNG scheme"),
+        picture(b"GIF89a broken"),
+    ];
+    let mock = MockHttpClient::new();
+    mock.push_message_stream(BetaMessage::mock("P1 → T1\n"));
+    mock.push_message_stream(BetaMessage::mock("-"));
+    mock.push_api_error(400, ErrorType::InvalidRequest, "Could not process image");
+    let seen = RefCell::new(Vec::new());
+    let counts = RefCell::new(Vec::new());
+    see(
+        &mock.client(),
+        &[file.clone()],
+        |data, words| {
+            seen.borrow_mut()
+                .push((data.to_string(), words.to_string()))
+        },
+        |done, total| counts.borrow_mut().push((done, total)),
+    )
+    .await
+    .unwrap();
+    let data = |index: usize| file.pictures[index].data.clone();
+    assert_eq!(
+        seen.into_inner(),
+        [(data(0), "P1 → T1".into()), (data(1), String::new())]
+    );
+    assert_eq!(counts.into_inner(), [(0, 3), (1, 3), (2, 3), (3, 3)]);
+
+    let requests: Vec<_> = mock
+        .requests()
+        .iter()
+        .map(|request| request.json())
+        .collect();
+    let shown = |index: usize| requests[index]["messages"][0]["content"].clone();
+    assert_eq!(shown(0)[0]["type"], "image");
+    assert_eq!(shown(0)[0]["source"]["media_type"], "image/png");
+    assert_eq!(shown(0)[0]["source"]["data"], data(0));
+    assert!(
+        shown(0)[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("4 завдання\n\n(here)")
+    );
+    assert_eq!(shown(1)[0]["type"], "document");
+
+    // Without money the rest would fail too.
+    let mock = MockHttpClient::new();
+    for _ in 0..3 {
+        mock.push_api_error(
+            400,
+            ErrorType::InvalidRequest,
+            "Your credit balance is too low",
+        );
+    }
+    let failed = see(&mock.client(), &[file], |_, _| {}, |_, _| {}).await;
+    assert_eq!(failed.unwrap_err(), "На рахунку Claude скінчилися гроші.");
 }
 
 #[tokio::test]

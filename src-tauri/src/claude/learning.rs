@@ -8,11 +8,9 @@ use anthropic::{
     },
 };
 
-use super::{explain, files};
+use super::{LEARNING_MODEL, explain, files};
 use crate::material::{Lesson, Material};
 
-/// Learning happens once, so it goes to the stronger model.
-const LEARNING_MODEL: &str = "claude-opus-5-6";
 const LEARNING_TOKENS: i64 = 100_000;
 
 /// Reads all files and prepares answers. `progress` gets the number of answers written so far.
@@ -103,6 +101,13 @@ definitions of its terms, comparisons, and whatever else is in the material.
 - If there is no list, cover the whole material: definitions, classifications, formulas, causes and \
 effects, comparisons, names and dates.
 - Up to 80 answers in all, and more only if the list itself is longer.
+- If the files hold solved tasks, models or schemes, the examiner will ask about each of them too: \
+what every part of it is for, how it works step by step, why it is built this way and not in \
+another, which methods or formulas suit it and which don't, and what changes if a condition \
+changes. Name the task in the question by its number or title, as the examiner would.
+
+What a picture shows is told in words between <picture> and </picture>. The student and the examiner \
+see the picture itself, so speak of it as of the scheme or model, and never of its description.
 
 How to answer:
 - Take the facts from the files. What they don't state, answer from your own knowledge of the \

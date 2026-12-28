@@ -4,57 +4,32 @@ use std::io::{Cursor, Read};
 
 use quick_xml::{Reader, events::Event};
 
-use super::xml::{attribute, broken, text_of};
+use super::{
+    Content,
+    xml::{attribute, broken, text_of},
+};
+use crate::material::{PICTURE, Picture};
 
 /// Far more than the text of any real document. A small archive can unpack to gigabytes.
 const MAX_PART: u64 = 100_000_000;
 
-/// The text of a Word file, with its footnotes and diagrams at the end.
-pub fn document(bytes: &[u8]) -> Result<String, String> {
+/// A Word file, with its footnotes and diagrams at the end.
+pub fn document(bytes: &[u8]) -> Result<Content, String> {
     let mut file = File::open(bytes)?;
     let main = file.main_part()?;
-    let mut text = file.text(&main)?;
-    for relation in file.relations(&main)? {
-        let heading = match &*relation.kind {
-            "footnotes" | "endnotes" => "Виноски:\n",
-            "diagramData" => "",
-            _ => continue,
-        };
-        add(&mut text, heading, &file.text(&relation.target)?);
-    }
-    Ok(text.trim().to_string())
+    file.content(&main)
 }
 
-/// The text of each slide in the order of the show, with its diagrams and the speaker's notes.
-pub fn slides(bytes: &[u8]) -> Result<Vec<String>, String> {
+/// The slides in the order of the show, each with its diagrams and the speaker's notes.
+pub fn slides(bytes: &[u8]) -> Result<Vec<Content>, String> {
     let mut file = File::open(bytes)?;
     let main = file.main_part()?;
     let parts = file.relations(&main)?;
     slide_ids(&file.read(&main)?)?
         .into_iter()
         .filter_map(|id| parts.iter().find(|part| part.id == id))
-        .map(|slide| {
-            let mut text = file.text(&slide.target)?;
-            for relation in file.relations(&slide.target)? {
-                let heading = match &*relation.kind {
-                    "notesSlide" => "Нотатки до слайда:\n",
-                    "diagramData" => "",
-                    _ => continue,
-                };
-                add(&mut text, heading, &file.text(&relation.target)?);
-            }
-            Ok(text)
-        })
+        .map(|slide| file.content(&slide.target))
         .collect()
-}
-
-fn add(text: &mut String, heading: &str, more: &str) {
-    let more = more.trim();
-    if !more.is_empty() {
-        text.push('\n');
-        text.push_str(heading);
-        text.push_str(more);
-    }
 }
 
 fn slide_ids(presentation: &str) -> Result<Vec<String>, String> {
@@ -91,22 +66,60 @@ impl<'a> File<'a> {
             .map_err(broken)
     }
 
-    fn read(&mut self, name: &str) -> Result<String, String> {
-        let mut xml = String::new();
+    fn read_bytes(&mut self, name: &str) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
         self.0
             .by_name(name)
             .map_err(broken)?
             .take(MAX_PART)
-            .read_to_string(&mut xml)
+            .read_to_end(&mut bytes)
             .map_err(broken)?;
-        if xml.len() as u64 == MAX_PART {
+        if bytes.len() as u64 == MAX_PART {
             return Err("Файл завеликий.".into());
         }
-        Ok(xml)
+        Ok(bytes)
     }
 
-    fn text(&mut self, name: &str) -> Result<String, String> {
-        text_of(&self.read(name)?)
+    fn read(&mut self, name: &str) -> Result<String, String> {
+        String::from_utf8(self.read_bytes(name)?).map_err(broken)
+    }
+
+    /// The text and pictures of a part, and of what is shown together with it.
+    fn content(&mut self, part: &str) -> Result<Content, String> {
+        let relations = self.relations(part)?;
+        let mut content = self.text(part, &relations)?;
+        for relation in &relations {
+            let heading = match &*relation.kind {
+                "footnotes" | "endnotes" => "Виноски:\n",
+                "notesSlide" => "Нотатки до слайда:\n",
+                "diagramData" => "",
+                _ => continue,
+            };
+            content.add(heading, self.text(&relation.target, &[])?);
+        }
+        Ok(content)
+    }
+
+    fn text(&mut self, part: &str, relations: &[Relation]) -> Result<Content, String> {
+        let mut content = Content::default();
+        let text = text_of(&self.read(part)?)?;
+        // Every other piece is the name of a picture.
+        for (index, piece) in text.split(PICTURE).enumerate() {
+            if index % 2 == 0 {
+                content.text.push_str(piece);
+                continue;
+            }
+            let relation = relations.iter().find(|relation| relation.id == piece);
+            let bytes = relation.and_then(|relation| self.read_bytes(&relation.target).ok());
+            match bytes.and_then(|bytes| Picture::new(&bytes)) {
+                Some(picture) => {
+                    content.text.push(PICTURE);
+                    content.pictures.push(picture);
+                }
+                None => content.is_partial = true,
+            }
+        }
+        Ok(content)
     }
 
     fn main_part(&mut self) -> Result<String, String> {

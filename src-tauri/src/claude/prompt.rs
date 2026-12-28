@@ -28,7 +28,7 @@ pub fn answering_prompt(material: &Material, answers: &[Answer]) -> String {
 - В отличие от среднего, она устойчива к выбросам."
         }
     };
-    let source = material.files.first().map_or(String::new(), |file| {
+    let first = material.files.first().map_or(String::new(), |file| {
         // Pages and slides begin with a mark such as `[с. 1]`.
         let place = file
             .text
@@ -40,6 +40,10 @@ pub fn answering_prompt(material: &Material, answers: &[Answer]) -> String {
             None => title(file).to_string(),
         }
     });
+    // The first file can be a list of questions, which states no facts. The sources of the
+    // prepared answers do.
+    let known = answers.iter().find_map(|answer| answer.source.clone());
+    let source = known.unwrap_or(first);
     let mut choices = format!(
         "- `{WRITTEN}` when they ask something about the subject, even if the material doesn't \
          cover it.\n"
@@ -129,6 +133,12 @@ For example, to a question about the median that you answer yourself:
 {WRITTEN}
 {example}
 @ {NO_SOURCE}
+
+What a picture in the material shows is told in words between <picture> and </picture>. The student \
+and the friend see the picture itself. They may name a task, scheme or model by its number or title, \
+such as \"мережа з питання 4\": find the one in the material that fits all of their words, because \
+several files can have the same numbers. Then answer about exactly that one, with its own elements \
+and values. The source of what a picture shows is the file that it is in.
 
 Take the facts from the material. What it doesn't state, answer from your own knowledge of the \
 subject, in the context of the material: within its topic and course, in its terms and notation. If \

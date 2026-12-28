@@ -9,6 +9,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anthropic = { version = "0.5.0", features = ["schemars"] }
+base64 = "0.22.1"
 # 0.19 adds a separate loopback API. In 0.18 a headset whose microphone and
 # headphones are one device would record the microphone instead of the call.
 # Move to the crates.io release once 0.19 is out.

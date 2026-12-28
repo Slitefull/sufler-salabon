@@ -1,6 +1,8 @@
-//! Pulls plain text out of the files that the prompter learns from.
+//! Pulls text and pictures out of the files that the prompter learns from.
 
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, WINDOWS_1251};
+
+use crate::material::{File, PICTURE, Picture};
 
 mod office;
 mod pdf;
@@ -11,29 +13,39 @@ mod xml;
 /// A page with fewer letters holds nothing but a page number or a caption.
 const LETTERS_OF_A_PAGE: usize = 10;
 
-#[derive(Debug, PartialEq)]
-pub struct Extracted {
-    pub text: String,
-    /// What the user should know about a file that isn't read in full.
-    pub warning: Option<String>,
+/// A document or a part of it.
+#[derive(Debug, Default)]
+struct Content {
+    /// Has a `PICTURE` for each of the pictures.
+    text: String,
+    pictures: Vec<Picture>,
+    /// There are drawings or pictures that can't be shown to Claude.
+    is_partial: bool,
 }
 
-impl From<String> for Extracted {
-    fn from(text: String) -> Self {
-        Self {
-            text,
-            warning: None,
+impl Content {
+    fn add(&mut self, heading: &str, more: Self) {
+        self.is_partial |= more.is_partial;
+        let text = more.text.trim();
+        if !text.is_empty() {
+            self.text.push('\n');
+            self.text.push_str(heading);
+            self.text.push_str(text);
+            self.pictures.extend(more.pictures);
         }
     }
 }
 
-pub fn extract_text(name: &str, bytes: &[u8]) -> Result<Extracted, String> {
+pub fn read(name: &str, bytes: &[u8]) -> Result<File, String> {
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
-    let extracted = match extension.to_lowercase().as_str() {
-        "pdf" => numbered("с.", &pdf::pages(bytes)?),
-        "docx" => office::document(bytes)?.into(),
-        "pptx" => numbered("слайд", &office::slides(bytes)?),
-        "txt" | "md" => plain(bytes)?.into(),
+    let content = match extension.to_lowercase().as_str() {
+        "pdf" => numbered("с.", pdf::pages(bytes)?),
+        "docx" => office::document(bytes)?,
+        "pptx" => numbered("слайд", office::slides(bytes)?),
+        "txt" | "md" => Content {
+            text: plain(bytes)?.replace(PICTURE, ""),
+            ..Content::default()
+        },
         "doc" | "ppt" => {
             return Err(format!(
                 "«{name}» у старому форматі. Збережи його як DOCX, PPTX або PDF."
@@ -45,38 +57,36 @@ pub fn extract_text(name: &str, bytes: &[u8]) -> Result<Extracted, String> {
             ));
         }
     };
-    if letters(&extracted.text) == 0 {
-        return Err(format!(
-            "У «{name}» немає тексту, схоже на скан. Потрібен файл, де текст можна виділити."
-        ));
+    if letters(&content.text) == 0 && content.pictures.is_empty() {
+        return Err(format!("У «{name}» не знайшлося ні тексту, ні малюнків."));
     }
-    Ok(extracted)
+    Ok(File {
+        name: name.into(),
+        text: content.text.trim().into(),
+        warning: content
+            .is_partial
+            .then(|| "частину схем не видно, збережи файл як PDF".into()),
+        pictures: content.pictures,
+    })
 }
 
 fn letters(text: &str) -> usize {
     text.chars().filter(|c| c.is_alphabetic()).count()
 }
 
-/// Puts a page mark before each non-empty page, so that answers can name their source.
-fn numbered(label: &str, pages: &[String]) -> Extracted {
-    if pages.iter().all(|page| letters(page) == 0) {
-        return String::new().into();
+/// Puts a page mark before each page that isn't empty, so that answers can name their source.
+fn numbered(label: &str, pages: Vec<Content>) -> Content {
+    let mut all = Content::default();
+    if pages
+        .iter()
+        .all(|page| letters(&page.text) == 0 && page.pictures.is_empty())
+    {
+        return all;
     }
-    let text = pages
-        .iter()
-        .enumerate()
-        .filter(|(_, text)| !text.trim().is_empty())
-        .map(|(index, text)| format!("[{label} {}]\n{}", index + 1, text.trim()))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let blank = pages
-        .iter()
-        .filter(|page| letters(page) < LETTERS_OF_A_PAGE)
-        .count();
-    // A few pictures are nothing special, but many may be scanned pages.
-    let warning =
-        (blank * 5 >= pages.len()).then(|| format!("без тексту {blank} з {}", pages.len()));
-    Extracted { text, warning }
+    for (index, page) in pages.into_iter().enumerate() {
+        all.add(&format!("\n[{label} {}]\n", index + 1), page);
+    }
+    all
 }
 
 /// Text files in Cyrillic are often not in UTF-8, and nothing in them says so.

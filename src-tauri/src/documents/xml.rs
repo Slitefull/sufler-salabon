@@ -6,6 +6,8 @@ use quick_xml::{
     events::{BytesStart, Event},
 };
 
+use crate::material::PICTURE;
+
 /// Deeper than any real document, and safe for the stack.
 const MAX_DEPTH: usize = 250;
 
@@ -23,6 +25,8 @@ pub fn attribute(tag: &BytesStart, name: &str) -> Option<String> {
         })
 }
 
+/// A picture stands in the text as the name of its relation between two `PICTURE`s. The name is
+/// empty for a drawing made of shapes, which has no picture to show.
 pub fn text_of(xml: &str) -> Result<String, String> {
     Ok(joined(&children(&mut Reader::from_str(xml), false, 0)?))
 }
@@ -53,7 +57,7 @@ fn children(
     let mut found = Vec::new();
     let add_text = |found: &mut Vec<Element>, text: String| {
         found.push(Element {
-            text,
+            text: text.replace(PICTURE, ""),
             ..Element::default()
         });
     };
@@ -116,6 +120,12 @@ fn written(tag: &BytesStart, name: &str, inside: &[Element]) -> String {
             setting.value.clone().unwrap_or_default()
         })
     };
+    let picture = |name: &str| {
+        format!(
+            "{PICTURE}{}{PICTURE}",
+            attribute(tag, name).unwrap_or_default()
+        )
+    };
     let below = |name| index('_', get(name));
     let above = |name| index('^', get(name));
 
@@ -128,6 +138,11 @@ fn written(tag: &BytesStart, name: &str, inside: &[Element]) -> String {
         "br" | "cr" => "\n".into(),
         "tab" | "ptab" => "\t".into(),
         "noBreakHyphen" => "-".into(),
+        "blip" => picture("embed"),
+        "imagedata" => picture("id"),
+        // Arrows and charts.
+        "cxnSp" | "chart" => picture("-"),
+        "wsp" if has("cNvCnPr") => picture("-"),
         "sym" => symbol(tag).map(String::from).unwrap_or_default(),
 
         "f" if has("num") => {
