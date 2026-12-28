@@ -237,6 +237,7 @@ fn terms_stay_within_the_limit() {
     let lesson = Lesson {
         topic: "Т".repeat(500),
         terms: vec!["термін".repeat(100); 50],
+        effects: Vec::new(),
         answers: vec![],
     };
     let message: serde_json::Value =

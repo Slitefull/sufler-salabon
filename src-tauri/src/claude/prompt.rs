@@ -49,6 +49,15 @@ pub fn answering_prompt(material: &Material, answers: &[Answer]) -> String {
          cover it.\n"
     );
     let mut prepared = String::new();
+    let effects = material.learned.iter().flat_map(|l| &l.lesson.effects);
+    let effects: String = effects.map(|effect| format!("{effect}\n")).collect();
+    if !effects.is_empty() {
+        prepared = format!(
+            "\n\nWhat affects what in the schemes and models of the material, traced beforehand and \
+             checked. If they ask what happens or what changes, answer from these lines, and add no \
+             other effect:\n<effects>\n{effects}</effects>"
+        );
+    }
     if let Some(example) = answers.get(answers.len() / 2) {
         choices = format!(
             "\

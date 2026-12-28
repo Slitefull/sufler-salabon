@@ -28,6 +28,7 @@ pub fn material() -> Material {
             lesson: Lesson {
                 topic: "Мікроекономіка".into(),
                 terms: vec!["еластичність".into()],
+                effects: vec!["Схема 1: черга 2 повна, K1 цього не відчуває.".into()],
                 answers: vec![answer("Що таке попит?"), answer("Що таке пропозиція?")],
             },
         }),
@@ -64,7 +65,10 @@ async fn learning_counts_answers_as_they_arrive() {
     let body = request.json();
     assert_eq!(body["fallbacks"], "default");
     assert_eq!(body["output_config"]["effort"], "high");
-    assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+    let format = &body["output_config"]["format"];
+    assert_eq!(format["type"], "json_schema");
+    let required = format["schema"]["required"].as_array().unwrap();
+    assert!(required.contains(&"effects".into()));
     let question = body["messages"][0]["content"].as_str().unwrap();
     assert!(question.contains("<file name=\"Лекція.pdf\">"));
     assert!(question.ends_with("Prepare the answers in Ukrainian."));

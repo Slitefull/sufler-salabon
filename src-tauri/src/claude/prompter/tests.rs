@@ -269,6 +269,8 @@ async fn warm_up_and_questions_share_the_cached_part() {
     let prompt = system["text"].as_str().unwrap();
     assert!(prompt.contains("Попит залежить від ціни"));
     assert!(prompt.contains("# Що таке пропозиція?"));
+    let effects = "<effects>\nСхема 1: черга 2 повна, K1 цього не відчуває.\n</effects>";
+    assert!(prompt.contains(effects));
     assert_eq!(
         question["messages"][0]["content"],
         "Earlier in the call:\nThey said: Привіт\nYou suggested: Вітаю\n\n\
@@ -285,5 +287,7 @@ fn answers_in_another_language_are_written_anew() {
     assert!(prompter.answers.is_empty());
     assert!(prompter.system.text.contains("in Russian"));
     assert!(!prompter.system.text.contains("prepared"));
+    // Facts serve in any language.
+    assert!(prompter.system.text.contains("<effects>"));
     assert!(prompter.system.text.contains("Медиана"));
 }

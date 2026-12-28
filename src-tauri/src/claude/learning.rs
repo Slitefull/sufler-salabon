@@ -80,11 +80,12 @@ pub async fn learn(
         return Err("У цих файлах не знайшлося, про що питати.".into());
     }
     // Live answers find their parts by lines.
-    for answer in &mut lesson.answers {
+    let answers = lesson.answers.iter_mut().flat_map(|answer| {
         let parts = [&mut answer.question, &mut answer.opening];
-        for text in parts.into_iter().chain(&mut answer.points) {
-            *text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        }
+        parts.into_iter().chain(&mut answer.points)
+    });
+    for text in answers.chain(&mut lesson.effects) {
+        *text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     }
     Ok(lesson)
 }
@@ -108,6 +109,16 @@ changes. Name the task in the question by its number or title, as the examiner w
 
 What a picture shows is told in words between <picture> and </picture>. The student and the examiner \
 see the picture itself, so speak of it as of the scheme or model, and never of its description.
+
+What affects what:
+During the call a quicker program answers \"what happens if\" from the effects that you list, because \
+it can't trace a scheme itself. So every line of them has to be complete and exactly right. Take \
+the schemes, networks and models that have connected parts, and in each of them every queue, \
+resource, limit and rate. Trace along the connections what happens when it is full, busy, stopped, \
+faster or slower: which parts feel it, in what order, and where the effect stops and why. Name also \
+the parts that one could wrongly expect to be affected, and say why they aren't. One case a line, \
+up to 35 words, beginning with the task or scheme by its number or title. Up to 25 lines for one \
+scheme and 60 in all. If the files have no such schemes, leave the list empty.
 
 How to answer:
 - Take the facts from the files. What they don't state, answer from your own knowledge of the \

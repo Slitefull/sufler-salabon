@@ -155,6 +155,10 @@ pub struct Lesson {
     pub topic: String,
     /// Up to 100 names, terms and abbreviations from the material that speech recognition could mishear.
     pub terms: Vec<String>,
+    /// What affects what in the schemes and models of the material, one case a line.
+    #[serde(default)]
+    #[schemars(!default)]
+    pub effects: Vec<String>,
     pub answers: Vec<Answer>,
 }
 
@@ -290,6 +294,7 @@ mod tests {
                 lesson: Lesson {
                     topic: "Економіка".into(),
                     terms: vec!["ВВП".into()],
+                    effects: Vec::new(),
                     answers: vec![],
                 },
             }),
@@ -309,6 +314,17 @@ mod tests {
         let mut material = learned();
         material.remove("a.txt");
         assert!(material.files.is_empty() && material.learned.is_none());
+    }
+
+    #[test]
+    fn answers_of_an_older_version_stay() {
+        let mut saved = serde_json::to_value(learned()).unwrap();
+        let lesson = saved["learned"]["lesson"].as_object_mut().unwrap();
+        lesson.remove("effects").unwrap();
+        assert_eq!(
+            serde_json::from_value::<Material>(saved).unwrap(),
+            learned()
+        );
     }
 
     #[test]
